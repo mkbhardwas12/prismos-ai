@@ -192,14 +192,14 @@ fn contains_term(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
-    let first_alnum = needle.chars().next().map_or(false, |c| c.is_alphanumeric());
-    let last_alnum = needle.chars().next_back().map_or(false, |c| c.is_alphanumeric());
+    let first_alnum = needle.chars().next().is_some_and(|c| c.is_alphanumeric());
+    let last_alnum = needle.chars().next_back().is_some_and(|c| c.is_alphanumeric());
     let mut from = 0;
     while let Some(pos) = haystack[from..].find(needle) {
         let start = from + pos;
         let end = start + needle.len();
-        let before_ok = !first_alnum || haystack[..start].chars().next_back().map_or(true, |c| !c.is_alphanumeric());
-        let after_ok = !last_alnum || haystack[end..].chars().next().map_or(true, |c| !c.is_alphanumeric());
+        let before_ok = !first_alnum || haystack[..start].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = !last_alnum || haystack[end..].chars().next().is_none_or(|c| !c.is_alphanumeric());
         if before_ok && after_ok {
             return true;
         }
@@ -439,12 +439,12 @@ async fn main() -> ExitCode {
         context_recall: mean(rows.iter().filter_map(|r| r.context_recall)),
         source_found: (args.mode != Mode::Before).then(|| {
             rows.iter()
-                .filter(|r| r.source.as_ref().map_or(false, |s| r.passages.iter().any(|p| p.contains(s.as_str()))))
+                .filter(|r| r.source.as_ref().is_some_and(|s| r.passages.iter().any(|p| p.contains(s.as_str()))))
                 .count()
         }),
         chat_found: (args.mode != Mode::Before).then(|| {
             rows.iter()
-                .filter(|r| r.source.as_ref().map_or(false, |s| r.chat_context.iter().any(|p| p.contains(s.as_str()))))
+                .filter(|r| r.source.as_ref().is_some_and(|s| r.chat_context.iter().any(|p| p.contains(s.as_str()))))
                 .count()
         }),
         rows,

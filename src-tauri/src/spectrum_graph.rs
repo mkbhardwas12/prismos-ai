@@ -1263,7 +1263,7 @@ impl SpectrumGraph {
             }
         }
         if search_terms.len() > 24 {
-            search_terms.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+            search_terms.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
             search_terms.truncate(24);
         }
         search_terms

@@ -13,6 +13,7 @@ import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import SuggestionCard from "./SuggestionCard";
 import { generateGraphSuggestions } from "../lib/suggestions";
+import { loadMemoryNodes } from "../lib/memoryNodes";
 import type { ProactiveSuggestion, SpectrumNode } from "../types";
 import "./DailyBrief.css";
 
@@ -177,8 +178,7 @@ export default function DailyBrief({ onSuggestionClick, compact = false }: Daily
         const backendSugs: ProactiveSuggestion[] = JSON.parse(sugJson);
         let nodes: SpectrumNode[] = [];
         try {
-          const nodesJson = await invoke<string>("get_spectrum_nodes");
-          nodes = JSON.parse(nodesJson);
+          nodes = await loadMemoryNodes();
         } catch { /* no nodes yet */ }
         const enriched = generateGraphSuggestions(nodes, backendSugs);
         setGraphSuggestions(enriched);

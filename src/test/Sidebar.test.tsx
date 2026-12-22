@@ -98,4 +98,19 @@ describe("Sidebar", () => {
     }
     expect(document.querySelector(".sidebar-version")!.textContent).toMatch(/^v\d+\.\d+\.\d+/);
   });
+
+  it("'See all' counts exactly the list the Library shows and opens the Library", async () => {
+    localStorage.setItem("prismos.sidebar.insightsOpen", "1");
+    const onNavigate = vi.fn();
+    const many: SpectrumNode[] = Array.from({ length: 12 }, (_, i) => ({
+      ...mockNodes[0], id: `m-${i}`, label: i < 2 ? `chat ${i}` : `Memory ${i}`,
+    }));
+    await renderSidebar({ nodes: many, onNavigate, graphStats: { nodes: 5000, edges: 9 } });
+    // 2 of the 12 are placeholder-looking and hidden from "recent", but the
+    // Library lists all 12, so the count must say 12 (not 10, not 5000).
+    const more = screen.getByRole("button", { name: "See all 12 in Library" });
+    fireEvent.click(more);
+    expect(onNavigate).toHaveBeenCalledWith("spectrum");
+    localStorage.removeItem("prismos.sidebar.insightsOpen");
+  });
 });

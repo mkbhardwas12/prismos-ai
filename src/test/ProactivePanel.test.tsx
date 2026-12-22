@@ -79,12 +79,12 @@ describe("ProactivePanel", () => {
 
   it("shows graph insight when nodes are provided", async () => {
     await renderPanel();
-    expect(screen.getByText(/2 nodes in your graph/)).toBeInTheDocument();
+    expect(screen.getByText(/2 memories in your graph/)).toBeInTheDocument();
   });
 
   it("shows no graph insight when nodes are empty", async () => {
     await renderPanel({ nodes: [] });
-    expect(screen.queryByText(/nodes in your graph/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/memories in your graph/)).not.toBeInTheDocument();
   });
 
   it("has a refresh button", async () => {
@@ -96,7 +96,7 @@ describe("ProactivePanel", () => {
   it("calls onSuggestionSelect when graph insight is clicked", async () => {
     const onSelect = vi.fn();
     await renderPanel({ onSuggestionSelect: onSelect });
-    const graphBtn = screen.getByText(/2 nodes in your graph/);
+    const graphBtn = screen.getByText(/2 memories in your graph/);
     await act(async () => { fireEvent.click(graphBtn.closest("button")!); });
     expect(onSelect).toHaveBeenCalledWith(expect.stringMatching(/knowledge graph/));
   });

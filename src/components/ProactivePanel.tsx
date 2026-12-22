@@ -336,10 +336,10 @@ export default function ProactivePanel({
             <div className="proactive-panel__graph-insight">
               <button
                 className="proactive-panel__feed-item"
-                onClick={() => act(`What patterns or insights have emerged in my knowledge graph? I have ${nodes.length} nodes.`)}
+                onClick={() => act(`What patterns or insights have emerged in my knowledge graph? I have ${nodes.length} memories (not counting document passages).`)}
               >
                 <span className="proactive-panel__feed-item-text">
-                  🕸️ {nodes.length} node{nodes.length !== 1 ? "s" : ""} in your graph — explore insights
+                  🕸️ {nodes.length} {nodes.length !== 1 ? "memories" : "memory"} in your graph — explore insights
                 </span>
               </button>
             </div>

@@ -268,9 +268,10 @@ export default function Sidebar({
                           </li>
                         ))}
                       </ul>
-                      {realNodes.length > 8 && (
-                        <button className="sidebar-more-btn" onClick={() => handleNavigate("graph")}>
-                          See all {realNodes.length.toLocaleString()} in Memory
+                      {/* The Library lists exactly `nodes`, so this count is what it shows. */}
+                      {nodes.length > Math.min(8, realNodes.length) && (
+                        <button className="sidebar-more-btn" onClick={() => handleNavigate("spectrum")}>
+                          See all {nodes.length.toLocaleString()} in Library
                         </button>
                       )}
                     </>

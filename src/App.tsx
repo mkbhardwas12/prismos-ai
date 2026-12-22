@@ -18,6 +18,7 @@ import OnboardingWizard from "./components/OnboardingWizard";
 import SpotlightOverlay from "./components/SpotlightOverlay";
 import BrainWrapped from "./components/BrainWrapped";
 import { DEFAULT_SETTINGS } from "./lib/config";
+import { loadMemoryNodes } from "./lib/memoryNodes";
 import PrismosMark from "./components/PrismosMark";
 import type { Agent, SpectrumNode, AppSettings, GraphStats, CollaborationSummary, DebateSummary, AgentActivity, ProactiveSuggestion } from "./types";
 
@@ -143,8 +144,9 @@ function App() {
 
   const loadNodes = useCallback(async () => {
     try {
-      const result = await invoke<string>("get_spectrum_nodes");
-      setNodes(JSON.parse(result));
+      // Memory list only: passages and legacy suggestion cards stay in the
+      // graph but are not reloaded after every message (see memoryNodes.ts).
+      setNodes(await loadMemoryNodes());
     } catch (e) {
       console.error("Failed to load spectrum nodes:", e);
     }

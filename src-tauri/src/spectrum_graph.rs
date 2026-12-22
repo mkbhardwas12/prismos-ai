@@ -685,6 +685,69 @@ impl SpectrumGraph {
         Ok(nodes)
     }
 
+    /// The list the UI reloads after every message: every node except raw
+    /// document passages (`doc_chunk`), superseded passages
+    /// (`doc_chunk_retired`) and legacy generated cards (`suggestion`).
+    /// Same shape and order as [`Self::get_all_nodes`]. `connections` only
+    /// holds ids that are also in this list, so the UI never receives an id it
+    /// cannot resolve. Passages stay reachable by id (`get_node`), through a
+    /// document's edges (`get_connections`) and through search; nothing is
+    /// removed from the graph. Reads only: no access counts change.
+    pub fn get_memory_nodes(
+        &self,
+    ) -> Result<Vec<SpectrumNode>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, label, content, node_type,
+                    COALESCE(layer, 'context'), COALESCE(access_count, 0),
+                    COALESCE(last_accessed, updated_at), created_at, updated_at
+             FROM nodes
+             WHERE node_type NOT IN ('suggestion', 'doc_chunk', 'doc_chunk_retired')
+             ORDER BY updated_at DESC, id",
+        )?;
+
+        let mut nodes: Vec<SpectrumNode> = stmt
+            .query_map([], |row| {
+                Ok(SpectrumNode {
+                    id: row.get(0)?,
+                    label: row.get(1)?,
+                    content: row.get(2)?,
+                    node_type: row.get(3)?,
+                    layer: row.get(4)?,
+                    access_count: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                    connections: vec![],
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if nodes.is_empty() {
+            return Ok(nodes);
+        }
+
+        let kept: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let mut edge_stmt = self.conn.prepare("SELECT source_id, target_id FROM edges ORDER BY id")?;
+        let mut rows = edge_stmt.query([])?;
+        let mut conn_map: HashMap<String, Vec<String>> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let src: String = row.get(0)?;
+            let tgt: String = row.get(1)?;
+            if kept.contains(&src) && kept.contains(&tgt) {
+                conn_map.entry(src.clone()).or_default().push(tgt.clone());
+                conn_map.entry(tgt).or_default().push(src);
+            }
+        }
+        for node in &mut nodes {
+            if let Some(conns) = conn_map.remove(&node.id) {
+                node.connections = conns;
+                node.connections.sort();
+                node.connections.dedup();
+            }
+        }
+        Ok(nodes)
+    }
+
     /// Get a single node by ID, incrementing access count (closed-loop signal)
     pub fn get_node(
         &self,
@@ -4291,6 +4354,139 @@ mod tests {
         // At least one node should have connections populated
         let connected = nodes.iter().any(|n| !n.connections.is_empty());
         assert!(connected, "connections not populated in get_all_nodes");
+    }
+
+    fn memory_fixture() -> (SpectrumGraph, tempfile::TempDir, Vec<String>) {
+        let (g, dir) = test_graph();
+        let chunks = vec![
+            SourceDocumentChunk { content: "first passage".into(), char_start: 0, char_end: 13 },
+            SourceDocumentChunk { content: "second passage".into(), char_start: 13, char_end: 27 },
+            SourceDocumentChunk { content: "third passage".into(), char_start: 27, char_end: 40 },
+        ];
+        let ids = g.index_document_source("fixture.md", &chunks).unwrap();
+        // Re-index with two chunks: the third becomes doc_chunk_retired.
+        g.index_document_source("fixture.md", &chunks[..2]).unwrap();
+        (g, dir, ids)
+    }
+
+    #[test]
+    fn test_get_memory_nodes_excludes_exactly_passages_and_suggestions() {
+        let (g, _dir, chunk_ids) = memory_fixture();
+        let kept_types = ["learning", "entity", "work", "conversation", "reference", "note"];
+        let mut kept_ids = Vec::new();
+        for t in kept_types {
+            kept_ids.push(g.add_node(&format!("A {t}"), &format!("long {t} body ").repeat(50), t).unwrap().id);
+        }
+        let suggestion = g.add_node("Card", "generated card", "suggestion").unwrap();
+        let doc_id = document_node_id("fixture.md");
+        assert_eq!(g.get_node_without_access(&chunk_ids[2]).unwrap().unwrap().node_type, "doc_chunk_retired");
+
+        let all = g.get_all_nodes().unwrap();
+        let memory = g.get_memory_nodes().unwrap();
+        let memory_ids: HashSet<&str> = memory.iter().map(|n| n.id.as_str()).collect();
+
+        // Exactly the three types are gone; every other node is kept.
+        let expected: Vec<&SpectrumNode> = all.iter()
+            .filter(|n| !matches!(n.node_type.as_str(), "suggestion" | "doc_chunk" | "doc_chunk_retired"))
+            .collect();
+        assert_eq!(memory.len(), expected.len());
+        assert_eq!(memory.len(), kept_types.len() + 1, "six kept types plus the document node");
+        assert!(memory_ids.contains(doc_id.as_str()));
+        for id in &kept_ids { assert!(memory_ids.contains(id.as_str())); }
+        assert!(!memory_ids.contains(suggestion.id.as_str()));
+        for id in &chunk_ids { assert!(!memory_ids.contains(id.as_str())); }
+
+        // Same order as the full list, full content, same fields.
+        let expected_order: Vec<&str> = expected.iter().map(|n| n.id.as_str()).collect();
+        let actual_order: Vec<&str> = memory.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(actual_order, expected_order);
+        for (m, e) in memory.iter().zip(expected.iter()) {
+            assert_eq!(m.content, e.content);
+            assert_eq!(m.label, e.label);
+            assert_eq!(m.access_count, e.access_count);
+        }
+    }
+
+    #[test]
+    fn test_get_memory_nodes_connections_only_point_inside_the_list() {
+        let (g, _dir, chunk_ids) = memory_fixture();
+        let a = g.add_node("A", "a", "learning").unwrap();
+        let b = g.add_node("B", "b", "entity").unwrap();
+        let card = g.add_node("Card", "c", "suggestion").unwrap();
+        let doc_id = document_node_id("fixture.md");
+        g.add_edge(&a.id, &b.id, "related", 1.0).unwrap();
+        g.add_edge(&a.id, &card.id, "related", 1.0).unwrap();
+        g.add_edge(&a.id, &chunk_ids[0], "cites", 1.0).unwrap();
+        g.add_edge(&doc_id, &a.id, "mentions", 1.0).unwrap();
+
+        let memory = g.get_memory_nodes().unwrap();
+        let ids: HashSet<&str> = memory.iter().map(|n| n.id.as_str()).collect();
+        for n in &memory {
+            for c in &n.connections { assert!(ids.contains(c.as_str()), "dangling connection {c}"); }
+        }
+        let find = |id: &str| memory.iter().find(|n| n.id == id).unwrap();
+        let mut want_a = vec![b.id.clone(), doc_id.clone()];
+        want_a.sort();
+        assert_eq!(find(&a.id).connections, want_a);
+        assert_eq!(find(&b.id).connections, vec![a.id.clone()]);
+        // The document's has_chunk edges point at passages, which are not listed.
+        assert_eq!(find(&doc_id).connections, vec![a.id.clone()]);
+        // The edges themselves are untouched and still reachable per node.
+        assert_eq!(g.get_connections(&doc_id).unwrap().iter().filter(|e| e.relation == "has_chunk").count(), 2);
+
+        // get_all_nodes is unchanged: it still reports every edge end.
+        let all = g.get_all_nodes().unwrap();
+        let full_a = all.iter().find(|n| n.id == a.id).unwrap();
+        assert_eq!(full_a.connections.len(), 4);
+        assert_eq!(all.len(), memory.len() + chunk_ids.len() + 1);
+    }
+
+    #[test]
+    fn test_get_memory_nodes_json_is_at_least_10x_smaller_on_a_passage_heavy_graph() {
+        let (g, _dir) = test_graph();
+        for i in 0..50 {
+            g.add_node(&format!("Note {i}"), &format!("An ordinary note number {i} with a short body."), "note").unwrap();
+        }
+        let passage: String = "lorem ipsum dolor sit amet ".repeat(80).chars().take(2000).collect();
+        let chunks: Vec<SourceDocumentChunk> = (0..300).map(|i| SourceDocumentChunk {
+            content: passage.clone(), char_start: i * 2000, char_end: (i + 1) * 2000,
+        }).collect();
+        g.index_document_source("synthetic.md", &chunks).unwrap();
+        for i in 0..1000 {
+            g.add_node(&format!("Card {i}"), &format!("Generated suggestion card number {i} with some explanatory text"), "suggestion").unwrap();
+        }
+        let full = serde_json::to_string(&g.get_all_nodes().unwrap()).unwrap();
+        let memory = serde_json::to_string(&g.get_memory_nodes().unwrap()).unwrap();
+        assert!(full.len() >= 10 * memory.len(), "full {} bytes vs memory {} bytes", full.len(), memory.len());
+        assert_eq!(g.get_memory_nodes().unwrap().len(), 51);
+    }
+
+    /// Measurement on a COPY of a real graph. Prints counts, sizes and timings
+    /// only, never node text. Run with PRISMOS_BENCH_APP_DIR set and --ignored.
+    #[test]
+    #[ignore]
+    fn bench_memory_nodes_vs_all_nodes_on_a_graph_copy() {
+        let dir = std::env::var("PRISMOS_BENCH_APP_DIR").expect("set PRISMOS_BENCH_APP_DIR to a directory holding a COPY of spectrum_graph.db");
+        let g = SpectrumGraph::new(Path::new(&dir)).unwrap();
+        let measure = |name: &str, read: &dyn Fn() -> Vec<SpectrumNode>| {
+            let mut times = Vec::new();
+            let mut count = 0;
+            let mut bytes = 0;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let nodes = read();
+                let json = serde_json::to_string(&nodes).unwrap();
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                count = nodes.len();
+                bytes = json.len();
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("{name:<16} nodes={count:>6}  json_bytes={bytes:>10}  median_ms(read+serialize, 5 runs)={:.1}", times[2]);
+            bytes
+        };
+        let full = measure("get_all_nodes", &|| g.get_all_nodes().unwrap());
+        let memory = measure("get_memory_nodes", &|| g.get_memory_nodes().unwrap());
+        println!("size ratio: {:.1}x smaller", full as f64 / memory.max(1) as f64);
     }
 
     // ─── Edge Operations ───────────────────────────────────────────────────

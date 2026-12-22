@@ -221,6 +221,13 @@ export interface OllamaModel {
   modified_at?: string;
 }
 
+/** One earlier turn of the conversation, sent with an ordinary chat message
+ *  as short-term memory (see src/lib/chatHistory.ts). */
+export interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
 export interface Message {
   id: string;
   role: "user" | "ai" | "system";

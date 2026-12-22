@@ -12,6 +12,7 @@ import { detectReviewRequest, formatReportMarkdown, type ReviewReportPayload } f
 import { buildErrorMessage } from "../lib/errors";
 import { collectArtifactContext } from "../lib/artifactContext";
 import { issueAnswerReceipt, type ReceiptInput } from "../lib/receipts";
+import { buildChatHistory } from "../lib/chatHistory";
 import type { DriftReport } from "../types";
 import { analysisPrompt, chartFileTitle, chooseChartSpec, datasetSummary, detectTabularAttachment, renderChartHtml, toAggregateSpec, wantsChart, type Series, type TableProfile } from "../lib/dataLane";
 
@@ -42,6 +43,10 @@ export function useChat({
   refreshSuggestions,
 }: UseChatOptions) {
   const [messages, setMessages] = useState<Message[]>([]);
+  // Mirrors the committed messages so handleIntent can read the conversation
+  // as it was BEFORE the message being sent (setMessages is asynchronous).
+  const messagesRef = useRef<Message[]>([]);
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingPhase, setProcessingPhase] = useState<string>("");
   const [processingElapsed, setProcessingElapsed] = useState<number>(0);
@@ -138,6 +143,9 @@ export function useChat({
   }, [settings.answerReceiptsEnabled]);
 
   async function handleIntent(input: string, imageData?: string, documentText?: string) {
+    // Snapshot before the new user message is appended: it must never be part
+    // of its own history.
+    const previousMessages = messagesRef.current;
     const userMsg: Message = {
       id: crypto.randomUUID(),
       role: "user",
@@ -848,7 +856,12 @@ export function useChat({
         try {
           // This pipeline updates memory. Retrying it wholesale can repeat those
           // writes and silently switching pipelines/models hides the real error.
-          const resultJson = await invoke<string>("refract_intent", { input, model: settings.defaultModel || "mistral" });
+          const resultJson = await invoke<string>("refract_intent", {
+            input,
+            model: settings.defaultModel || "mistral",
+            // Short-term memory: the last few exchanges, so follow-ups make sense.
+            history: buildChatHistory(previousMessages),
+          });
           const result: RefractiveResult = JSON.parse(resultJson);
 
           // Build a clean, minimal footer — no internal debug info

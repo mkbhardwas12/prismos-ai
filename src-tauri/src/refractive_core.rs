@@ -358,14 +358,21 @@ impl RefractiveEngine {
         app_dir: &Path,
         app_handle: tauri::AppHandle,
         model: &str,
+        history: &[crate::chat_history::ChatTurn],
     ) -> Result<RefractiveResult, Box<dyn std::error::Error + Send + Sync>> {
         let start = Instant::now();
+
+        // Follow-up-aware retrieval: "why does that matter?" carries no topic of
+        // its own, so a follow-up searches with the previous question in front.
+        // Only retrieval uses this text; the model, intent and graph writes keep
+        // the current message.
+        let retrieval_text = crate::chat_history::retrieval_text(history, &intent.raw);
 
         // ── Step 0: Semantic layer — embed the query on local Ollama ──
         // Graceful: if the embed model isn't pulled or Ollama is down, we fall
         // back to keyword-only retrieval (exactly the old behavior). Localhost
         // only — the offline invariant holds.
-        let query_embedding = match crate::ollama_bridge::embed(&intent.raw, None).await {
+        let query_embedding = match crate::ollama_bridge::embed(&retrieval_text, None).await {
             Ok(v) => Some(v),
             Err(e) => {
                 eprintln!(
@@ -398,7 +405,8 @@ impl RefractiveEngine {
             }
         }
 
-        let context_results = graph.query_intent_hybrid(
+        let context_results = graph.query_intent_hybrid_logged(
+            &retrieval_text,
             &intent.raw,
             &intent_type_str,
             &intent.entities,
@@ -497,6 +505,7 @@ impl RefractiveEngine {
             app_dir,
             app_handle,
             model,
+            history,
         )
         .await?;
 
@@ -724,7 +733,7 @@ pub async fn process_intent_full(
     let parsed = lens.parse(raw_input);
 
     let engine = RefractiveEngine::new();
-    engine.refract(parsed, app_dir, app_handle, "mistral").await
+    engine.refract(parsed, app_dir, app_handle, "mistral", &[]).await
 }
 
 /// Get the full Spectrum Graph snapshot for frontend visualization.

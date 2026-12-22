@@ -555,6 +555,7 @@ impl WorkflowEngine {
         app_dir: &Path,
         app_handle: tauri::AppHandle,
         model: &str,
+        history: &[crate::chat_history::ChatTurn],
     ) -> Result<
         (crate::refractive_core::RefractiveResult, WorkflowState),
         Box<dyn std::error::Error + Send + Sync>,
@@ -726,7 +727,7 @@ impl WorkflowEngine {
                         } else {
                             user_content
                         };
-                        match crate::ollama_bridge::chat_completion(&model_name, &system_prompt, &user_content, None, None, few_shots).await {
+                        match crate::ollama_bridge::chat_completion(&model_name, &system_prompt, &user_content, None, None, few_shots, history).await {
                             Ok(r) if !r.text.trim().is_empty() => Ok(r),
                             Ok(_) => Err("The model returned an empty draft. No answer or knowledge was saved.".to_string()),
                             Err(e) => {

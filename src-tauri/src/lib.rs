@@ -31,6 +31,7 @@ mod web_research;
 mod answer_receipt;
 mod knowledge_drift;
 mod data_lane;
+mod chat_history;
 
 use std::sync::Mutex;
 use std::sync::Arc;
@@ -89,11 +90,18 @@ async fn process_intent_full(app: tauri::AppHandle, input: String) -> Result<Str
 
 /// Full Refractive Core pipeline: intent → Spectrum Graph context → agent → feedback → result
 #[tauri::command]
-async fn refract_intent(app: tauri::AppHandle, input: String, model: Option<String>) -> Result<String, String> {
+async fn refract_intent(
+    app: tauri::AppHandle,
+    input: String,
+    model: Option<String>,
+    history: Option<Vec<chat_history::ChatTurn>>,
+) -> Result<String, String> {
     let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let lens = intent_lens::IntentLens::new();
     let parsed = lens.parse(&input);
     let user_model = model.unwrap_or_else(|| "mistral".to_string());
+    // Short-term conversation memory: never trust the caller's list.
+    let history = chat_history::sanitize_history(&history.unwrap_or_default());
 
     // Detect code intent for smart routing
     let code_keywords = ["code", "function", "debug", "compile", "algorithm",
@@ -113,7 +121,7 @@ async fn refract_intent(app: tauri::AppHandle, input: String, model: Option<Stri
 
     let engine = refractive_core::RefractiveEngine::new();
     let result = engine
-        .refract(parsed, &app_dir, app.clone(), &model_name)
+        .refract(parsed, &app_dir, app.clone(), &model_name, &history)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -781,6 +789,16 @@ async fn get_spectrum_nodes(db: tauri::State<'_, DbState>) -> Result<String, Str
     serde_json::to_string(&nodes).map_err(|e| e.to_string())
 }
 
+/// The node list the UI reloads after every message: everything except raw
+/// document passages and legacy suggestion cards (see `get_memory_nodes`).
+/// `get_spectrum_nodes` still returns the complete list for other callers.
+#[tauri::command]
+async fn get_spectrum_memory_nodes(db: tauri::State<'_, DbState>) -> Result<String, String> {
+    let graph = db.0.lock().map_err(|e| e.to_string())?;
+    let nodes = graph.get_memory_nodes().map_err(|e| e.to_string())?;
+    serde_json::to_string(&nodes).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn add_spectrum_node(
     db: tauri::State<'_, DbState>,
@@ -1184,11 +1202,14 @@ async fn search_spectrum_nodes(db: tauri::State<'_, DbState>, query: String) -> 
 /// the chat uses (rare words count most). Reads the local graph only.
 #[tauri::command]
 async fn search_library_passages(db: tauri::State<'_, DbState>, query: String, limit: Option<usize>) -> Result<String, String> {
+    // Embed the question first (loopback model, no lock held across the await).
+    // Without the embedding model this stays keyword-only, exactly as before.
+    let embedding = ollama_bridge::embed(&query, None).await.ok();
     let graph = db.0.lock().map_err(|e| e.to_string())?;
     // Passages only, ranked among passages: in a large graph the general
     // top 20 can hold no document passages at all.
     let hits = graph
-        .query_doc_chunks(&query, limit.unwrap_or(24).clamp(1, 60))
+        .query_doc_chunks_hybrid(&query, limit.unwrap_or(24).clamp(1, 60), embedding.as_deref())
         .map_err(|e| e.to_string())?;
     let nodes: Vec<_> = hits.into_iter().map(|hit| hit.node).collect();
     serde_json::to_string(&nodes).map_err(|e| e.to_string())
@@ -1978,7 +1999,7 @@ async fn run_collaboration(app: tauri::AppHandle, input: String) -> Result<Strin
 
     let engine = refractive_core::RefractiveEngine::new();
     let result = engine
-        .refract(parsed, &app_dir, app.clone(), "mistral")
+        .refract(parsed, &app_dir, app.clone(), "mistral", &[])
         .await
         .map_err(|e| e.to_string())?;
 
@@ -3512,6 +3533,7 @@ pub fn run() {
             cancel_ollama_stream,
             // Spectrum Graph — CRUD
             get_spectrum_nodes,
+            get_spectrum_memory_nodes,
             get_spectrum_node,
             add_spectrum_node,
             search_spectrum_nodes,

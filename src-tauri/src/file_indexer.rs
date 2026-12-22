@@ -161,23 +161,27 @@ impl FileIndexer {
     /// Perform initial scan of all watched directories
     pub fn initial_scan(&mut self) -> Vec<PathBuf> {
         let mut files = Vec::new();
-
         for watch_path in &self.watch_paths.clone() {
-            for entry in WalkDir::new(watch_path)
-                .max_depth(5)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(|entry| !is_ignored_component(entry.path()))
-                .filter_map(|e| e.ok())
-            {
-                let path = entry.path().to_path_buf();
-                if is_indexable(&path) {
-                    files.push(path);
-                }
-            }
+            files.extend(Self::scan_folder(watch_path));
         }
-
         self.last_scan = Some(chrono::Utc::now().to_rfc3339());
+        files
+    }
+
+    /// One-shot scan of a folder with the watcher's exact rules (depth 5, no
+    /// symbolic links, ignored build/secret folders, supported text types,
+    /// 1 MB cap) — for on-demand indexing without a background watcher.
+    pub fn scan_folder(root: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = WalkDir::new(root)
+            .max_depth(5)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| !is_ignored_component(entry.path()))
+            .filter_map(|e| e.ok())
+            .map(|entry| entry.path().to_path_buf())
+            .filter(|path| is_indexable(path))
+            .collect();
+        files.sort();
         files
     }
 
@@ -194,15 +198,25 @@ impl FileIndexer {
         path: &Path,
         graph: &crate::spectrum_graph::SpectrumGraph,
     ) -> Result<IndexedFile, String> {
+        let (indexed, _) = Self::ingest_file(path, graph)?;
+        self.indexed_files.insert(PathBuf::from(&indexed.path), indexed.clone());
+        self.last_scan = Some(indexed.indexed_at.clone());
+        Ok(indexed)
+    }
+
+    /// Chunk one file into the graph (idempotent per source path) and return its
+    /// record and chunk count. Shared by the watcher and on-demand indexing.
+    pub fn ingest_file(
+        path: &Path,
+        graph: &crate::spectrum_graph::SpectrumGraph,
+    ) -> Result<(IndexedFile, usize), String> {
         if !is_indexable(path) { return Err("File is not an indexable regular text file".to_string()); }
         let path = path.canonicalize().map_err(|e| e.to_string())?;
         let (mut indexed, text) = Self::read_indexed_file(&path)?;
         let document = crate::doc_chunker::chunk_document(&text, &indexed.path);
         let ids = crate::doc_chunker::index_chunks_to_graph(graph, &document).map_err(|e| e.to_string())?;
         indexed.node_id = ids.first().cloned();
-        self.indexed_files.insert(path, indexed.clone());
-        self.last_scan = Some(indexed.indexed_at.clone());
-        Ok(indexed)
+        Ok((indexed, ids.len()))
     }
 
     fn read_indexed_file(path: &Path) -> Result<(IndexedFile, String), String> {

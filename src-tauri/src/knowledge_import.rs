@@ -344,9 +344,309 @@ pub fn chat_context_labels(app_dir: &Path, question: &str) -> Result<Vec<String>
     Ok(hits.into_iter().map(|hit| hit.node.label).collect())
 }
 
+/// Library retrieval exactly as the app's research lane does it: keyword
+/// passages fused with the question's semantic neighbours. Embeds the question
+/// through the loopback embedding model and fails loudly if it is unavailable,
+/// so an evaluation never silently degrades to keyword-only.
+pub async fn retrieve_passages_hybrid(
+    app_dir: &Path,
+    question: &str,
+    limit: usize,
+) -> Result<Vec<RetrievedPassage>, String> {
+    let app_dir = existing_directory(app_dir, "App directory")?;
+    validate_database_targets(&app_dir)?;
+    if !app_dir.join("spectrum_graph.db").is_file() {
+        return Err("No knowledge graph in that app directory; import a pack first".into());
+    }
+    let embedding = crate::ollama_bridge::embed(question, None)
+        .await
+        .map_err(|error| format!("Embedding the question failed: {error}"))?;
+    let graph = SpectrumGraph::new(&app_dir)
+        .map_err(|error| format!("Cannot open local knowledge graph: {error}"))?;
+    let hits = graph
+        .query_doc_chunks_hybrid(question, limit, Some(&embedding))
+        .map_err(|error| format!("Retrieval failed: {error}"))?;
+    Ok(hits
+        .into_iter()
+        .map(|hit| RetrievedPassage { label: hit.node.label, content: hit.node.content, score: hit.relevance_score })
+        .collect())
+}
+
+/// The chat path's retrieval: keyword `query_intent` merged with vector
+/// neighbours (`query_intent_hybrid`), as `refract` does on every chat turn.
+pub async fn chat_context_labels_hybrid(app_dir: &Path, question: &str) -> Result<Vec<String>, String> {
+    let app_dir = existing_directory(app_dir, "App directory")?;
+    validate_database_targets(&app_dir)?;
+    if !app_dir.join("spectrum_graph.db").is_file() {
+        return Err("No knowledge graph in that app directory; import a pack first".into());
+    }
+    let embedding = crate::ollama_bridge::embed(question, None)
+        .await
+        .map_err(|error| format!("Embedding the question failed: {error}"))?;
+    let graph = SpectrumGraph::new(&app_dir)
+        .map_err(|error| format!("Cannot open local knowledge graph: {error}"))?;
+    let hits = graph
+        .query_intent_hybrid(question, "query", &[], Some(&embedding))
+        .map_err(|error| format!("Retrieval failed: {error}"))?;
+    Ok(hits.into_iter().map(|hit| hit.node.label).collect())
+}
+
+// ─── On-demand folder indexing (no background watcher) ─────────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct SkippedFile {
+    pub file: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderIndexReport {
+    pub mode: String,
+    pub folder: String,
+    pub files_found: usize,
+    /// Files chunked into the graph (0 on dry runs).
+    pub files_indexed: usize,
+    pub chunks: usize,
+    /// Older single-node 4 KB previews of the same files, superseded by full text.
+    pub legacy_previews_retired: usize,
+    pub skipped: Vec<SkippedFile>,
+}
+
+/// Index a folder of the user's own text documents once, on demand — the same
+/// scan rules and chunking the in-app watcher uses, without a background
+/// watcher. Idempotent per file path. Dry runs never open the database. The
+/// report names files and counts, never their contents.
+pub fn index_folder(app_dir: &Path, folder: &Path, mode: ImportMode) -> Result<FolderIndexReport, String> {
+    let app_dir = existing_directory(app_dir, "App directory")?;
+    let folder = existing_directory(folder, "Folder to index")?;
+    let files = crate::file_indexer::FileIndexer::scan_folder(&folder);
+    let mut report = FolderIndexReport {
+        mode: if mode == ImportMode::Apply { "apply" } else { "dry-run" }.into(),
+        folder: folder.display().to_string(),
+        files_found: files.len(),
+        files_indexed: 0,
+        chunks: 0,
+        legacy_previews_retired: 0,
+        skipped: Vec::new(),
+    };
+    if mode == ImportMode::DryRun {
+        return Ok(report);
+    }
+    validate_database_targets(&app_dir)?;
+    let graph = SpectrumGraph::new(&app_dir)
+        .map_err(|error| format!("Cannot open local knowledge graph: {error}"))?;
+    for path in &files {
+        let name = path.strip_prefix(&folder).unwrap_or(path).display().to_string();
+        match crate::file_indexer::FileIndexer::ingest_file(path, &graph) {
+            Ok((indexed, chunks)) => {
+                report.files_indexed += 1;
+                report.chunks += chunks;
+                report.legacy_previews_retired += graph
+                    .retire_legacy_file_preview(&indexed.path)
+                    .map_err(|error| format!("Cannot retire superseded preview: {error}"))?;
+            }
+            Err(reason) => report.skipped.push(SkippedFile { file: name, reason }),
+        }
+    }
+    Ok(report)
+}
+
+// ─── Embedding backfill (loopback Ollama only, explicit opt-in) ────────────────
+
+#[derive(Debug, Serialize)]
+pub struct EmbedReport {
+    pub mode: String,
+    /// Nodes given a vector in this run (0 on dry runs).
+    pub embedded: usize,
+    /// Nodes still without a vector afterwards.
+    pub remaining: usize,
+    pub dimension: Option<usize>,
+    /// Why the run stopped before `remaining` reached zero, if it did.
+    pub stopped_early: Option<String>,
+}
+
+/// Give every graph node without a vector one, using the loopback Ollama
+/// daemon's embedding model and the exact recipe the chat path uses for its
+/// 12-nodes-per-query backfill — so freshly fed knowledge is semantically
+/// searchable at once. `limit` bounds the run. Dry runs only count.
+pub async fn embed_missing(app_dir: &Path, limit: usize, mode: ImportMode) -> Result<EmbedReport, String> {
+    embed_missing_with(app_dir, limit, mode, |text| async move {
+        crate::ollama_bridge::embed(&text, None)
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+pub(crate) async fn embed_missing_with<F, Fut>(
+    app_dir: &Path,
+    limit: usize,
+    mode: ImportMode,
+    mut embed: F,
+) -> Result<EmbedReport, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<f64>, String>>,
+{
+    let app_dir = existing_directory(app_dir, "App directory")?;
+    validate_database_targets(&app_dir)?;
+    if !app_dir.join("spectrum_graph.db").is_file() {
+        return Err("No local knowledge graph in this app directory".into());
+    }
+    let graph = SpectrumGraph::new(&app_dir)
+        .map_err(|error| format!("Cannot open local knowledge graph: {error}"))?;
+    let stored = graph.stored_embedding_dimension().map_err(|e| e.to_string())?;
+    let mut report = EmbedReport {
+        mode: if mode == ImportMode::Apply { "apply" } else { "dry-run" }.into(),
+        embedded: 0,
+        remaining: graph.count_nodes_missing_embedding().map_err(|e| e.to_string())?,
+        dimension: stored,
+        stopped_early: None,
+    };
+    if mode == ImportMode::DryRun {
+        return Ok(report);
+    }
+    'run: while report.embedded < limit {
+        let batch = graph
+            .nodes_missing_embedding((limit - report.embedded).min(64))
+            .map_err(|e| e.to_string())?;
+        if batch.is_empty() {
+            break;
+        }
+        for (id, label, content) in batch {
+            let vector = match embed(crate::spectrum_graph::embedding_text(&label, &content)).await {
+                Ok(vector) => vector,
+                Err(error) => {
+                    report.stopped_early = Some(format!(
+                        "Embedding model unavailable ({error}). Pull it with: ollama pull {}",
+                        crate::ollama_bridge::embed_model()
+                    ));
+                    break 'run;
+                }
+            };
+            if vector.is_empty() || !vector.iter().all(|x| x.is_finite()) {
+                report.stopped_early = Some("The embedding model returned an empty or non-finite vector".into());
+                break 'run;
+            }
+            match report.dimension {
+                Some(dimension) if dimension != vector.len() => {
+                    report.stopped_early = Some(format!(
+                        "This graph's vectors have {dimension} dimensions but the current embedding model returns {}. \
+                         Mixing them would corrupt semantic search; switch PRISMOS_EMBED_MODEL back or re-embed the whole graph.",
+                        vector.len()
+                    ));
+                    break 'run;
+                }
+                Some(_) => {}
+                None => report.dimension = Some(vector.len()),
+            }
+            graph.set_node_embedding(&id, &vector).map_err(|e| e.to_string())?;
+            report.embedded += 1;
+        }
+    }
+    report.remaining = graph.count_nodes_missing_embedding().map_err(|e| e.to_string())?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_text(directory: &Path, name: &str, text: &str) -> PathBuf {
+        let path = directory.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn folder_index_dry_run_counts_without_a_database() {
+        let app = tempfile::tempdir().unwrap();
+        let docs = tempfile::tempdir().unwrap();
+        write_text(docs.path(), "notes/plan.md", "# Plan\nShip the receipts feature.");
+        write_text(docs.path(), "data.csv", "a,b\n1,2\n");
+        write_text(docs.path(), "photo.png", "not text");
+        write_text(docs.path(), "node_modules/x.md", "ignored");
+        let report = index_folder(app.path(), docs.path(), ImportMode::DryRun).unwrap();
+        assert_eq!(report.files_found, 2, "png and node_modules must be ignored");
+        assert_eq!(report.files_indexed, 0);
+        assert!(!app.path().join("spectrum_graph.db").exists(), "dry run must not create a graph");
+    }
+
+    #[test]
+    fn folder_index_is_idempotent_retrievable_and_retires_legacy_previews() {
+        let app = tempfile::tempdir().unwrap();
+        let docs = tempfile::tempdir().unwrap();
+        let plan = write_text(docs.path(), "plan.md", "# Plan\nThe drift detector flags CVE-2025-31324 contradictions.");
+        write_text(docs.path(), "big.md", &"x".repeat(1_048_577));
+        let plan_path = plan.canonicalize().unwrap().display().to_string();
+        // An older indexer stored this file as one 4 KB "Local file" preview node.
+        let legacy_id = {
+            let graph = SpectrumGraph::new(app.path()).unwrap();
+            let content = format!("Local file: plan.md\nPath: {plan_path}\nSize: 10 bytes\n\n---\nold preview");
+            let other = format!("Local file: plan.md\nPath: {plan_path}-other\nSize: 1 bytes\n\n---\nunrelated");
+            graph.add_node("📄 plan.md (other)", &other, "document").unwrap();
+            graph.add_node("📄 plan.md", &content, "document").unwrap().id
+        };
+        let first = index_folder(app.path(), docs.path(), ImportMode::Apply).unwrap();
+        assert_eq!(first.files_found, 1, "files over 1 MB are not indexable");
+        assert_eq!(first.files_indexed, 1);
+        assert!(first.chunks >= 1);
+        assert_eq!(first.legacy_previews_retired, 1, "only the exact Path: line may match");
+        let graph = SpectrumGraph::new(app.path()).unwrap();
+        assert_eq!(graph.peek_node(&legacy_id).unwrap().unwrap().node_type, "doc_chunk_retired");
+        let hits = retrieve_passages(app.path(), "Which CVE does the drift detector flag?", 5).unwrap();
+        assert!(hits.iter().any(|hit| hit.content.contains("CVE-2025-31324")));
+        let nodes_before = graph.get_all_nodes().unwrap().len();
+        let second = index_folder(app.path(), docs.path(), ImportMode::Apply).unwrap();
+        assert_eq!(second.legacy_previews_retired, 0);
+        assert_eq!(graph.get_all_nodes().unwrap().len(), nodes_before, "re-indexing must not duplicate nodes");
+        let encoded = serde_json::to_string(&second).unwrap();
+        assert!(!encoded.contains("drift detector"), "reports carry names and counts, never text");
+    }
+
+    #[tokio::test]
+    async fn embedding_backfill_counts_fills_and_guards_dimensions() {
+        let app = tempfile::tempdir().unwrap();
+        assert!(embed_missing_with(app.path(), 10, ImportMode::Apply, |_| async { Ok(vec![1.0]) }).await.is_err(),
+            "no graph, no run");
+        {
+            let graph = SpectrumGraph::new(app.path()).unwrap();
+            for i in 0..5 {
+                graph.add_node(&format!("Fact {i}"), "PrismOS keeps knowledge local", "learning").unwrap();
+            }
+            graph.add_node_with_layer("Try this", "suggested prompt", "suggestion", "ephemeral").unwrap();
+        }
+        let dry = embed_missing_with(app.path(), 100, ImportMode::DryRun, |_| async { panic!("dry run must not embed") }).await.unwrap();
+        assert_eq!((dry.embedded, dry.remaining), (0, 5), "suggestions are never embedded");
+
+        let mut seen = Vec::new();
+        let partial = embed_missing_with(app.path(), 3, ImportMode::Apply, |text| {
+            seen.push(text);
+            async { Ok(vec![0.5, 0.25, 0.125]) }
+        }).await.unwrap();
+        assert_eq!((partial.embedded, partial.remaining, partial.dimension), (3, 2, Some(3)));
+        assert!(seen.iter().all(|t| t.starts_with("Fact ") && t.contains("\nPrismOS keeps knowledge local")));
+
+        let mismatch = embed_missing_with(app.path(), 10, ImportMode::Apply, |_| async { Ok(vec![1.0; 768]) }).await.unwrap();
+        assert_eq!(mismatch.embedded, 0);
+        assert!(mismatch.stopped_early.unwrap().contains("3 dimensions"));
+
+        let down = embed_missing_with(app.path(), 10, ImportMode::Apply, |_| async { Err("connection refused".to_string()) }).await.unwrap();
+        assert!(down.stopped_early.unwrap().contains("ollama pull"));
+        assert_eq!(down.remaining, 2);
+
+        let rest = embed_missing_with(app.path(), 10, ImportMode::Apply, |_| async { Ok(vec![0.1, 0.2, 0.3]) }).await.unwrap();
+        assert_eq!((rest.embedded, rest.remaining, rest.stopped_early), (2, 0, None));
+    }
+
+    #[test]
+    fn embedding_text_is_label_newline_content_capped_at_2000_chars() {
+        assert_eq!(crate::spectrum_graph::embedding_text("L", "body"), "L\nbody");
+        assert_eq!(crate::spectrum_graph::embedding_text("L", &"é".repeat(3000)).chars().count(), 2000);
+    }
 
     fn write_pack(directory: &Path, documents: &[(&str, &str)]) {
         let entries: Vec<_> = documents.iter().map(|(file, text)| {

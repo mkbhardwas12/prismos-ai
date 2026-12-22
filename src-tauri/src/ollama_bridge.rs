@@ -631,23 +631,22 @@ pub async fn chat(
     images: Option<Vec<String>>,
     few_shot_examples: Option<Vec<(String, String)>>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    chat_completion(model, system_prompt, user_content, base_url, images, few_shot_examples)
+    chat_completion(model, system_prompt, user_content, base_url, images, few_shot_examples, &[])
         .await
         .map(|c| c.text)
 }
 
-/// Same as [`chat`] but also reports whether the answer hit the token ceiling.
-pub async fn chat_completion(
-    model: &str,
+/// Message list for /api/chat, in order: [system] + few-shot (user, assistant)
+/// pairs + earlier conversation turns + the final user message. The history
+/// must already be sanitized (see `chat_history::sanitize_history`); an empty
+/// history gives exactly the list used before conversation memory existed.
+fn build_chat_messages(
     system_prompt: &str,
-    user_content: &str,
-    base_url: Option<&str>,
+    few_shot_examples: Vec<(String, String)>,
+    history: &[crate::chat_history::ChatTurn],
+    user_content: String,
     images: Option<Vec<String>>,
-    few_shot_examples: Option<Vec<(String, String)>>,
-) -> Result<ChatCompletion, Box<dyn std::error::Error + Send + Sync>> {
-    let url = private_inference_base_url(base_url);
-    let client = private_inference_client()?;
-
+) -> Vec<ChatMessage> {
     let mut messages = vec![];
 
     // System message — model treats this as persistent instructions
@@ -661,30 +660,52 @@ pub async fn chat_completion(
 
     // Few-shot examples from thumbs-up rated past responses
     // These ground the model on what "good" answers look like
-    if let Some(examples) = few_shot_examples {
-        for (q, a) in examples {
-            messages.push(ChatMessage {
-                role: "user".to_string(),
-                content: q,
-                images: None,
-            });
-            messages.push(ChatMessage {
-                role: "assistant".to_string(),
-                content: a,
-                images: None,
-            });
-        }
+    for (q, a) in few_shot_examples {
+        messages.push(ChatMessage { role: "user".to_string(), content: q, images: None });
+        messages.push(ChatMessage { role: "assistant".to_string(), content: a, images: None });
     }
 
-    // User message — the actual question with context. Thinking is controlled
-    // via the `think` request flag; any inline directive is translated+stripped.
-    let (think, user_content) = resolve_think(model, user_content);
-    let thinking = will_think(model, think);
+    // Short-term memory: the last few turns of this conversation, oldest first.
+    for turn in history {
+        messages.push(ChatMessage {
+            role: turn.role.clone(),
+            content: turn.content.clone(),
+            images: None,
+        });
+    }
+
     messages.push(ChatMessage {
         role: "user".to_string(),
         content: user_content,
         images,
     });
+    messages
+}
+
+/// Same as [`chat`] but also reports whether the answer hit the token ceiling.
+pub async fn chat_completion(
+    model: &str,
+    system_prompt: &str,
+    user_content: &str,
+    base_url: Option<&str>,
+    images: Option<Vec<String>>,
+    few_shot_examples: Option<Vec<(String, String)>>,
+    history: &[crate::chat_history::ChatTurn],
+) -> Result<ChatCompletion, Box<dyn std::error::Error + Send + Sync>> {
+    let url = private_inference_base_url(base_url);
+    let client = private_inference_client()?;
+
+    // User message — the actual question with context. Thinking is controlled
+    // via the `think` request flag; any inline directive is translated+stripped.
+    let (think, user_content) = resolve_think(model, user_content);
+    let thinking = will_think(model, think);
+    let messages = build_chat_messages(
+        system_prompt,
+        few_shot_examples.unwrap_or_default(),
+        history,
+        user_content,
+        images,
+    );
 
     let request = ChatRequest {
         model: model.to_string(),
@@ -1349,5 +1370,79 @@ mod tests {
         shown.push_str(&f.push("a < b"));
         shown.push_str(&f.finish());
         assert_eq!(shown, "a < b");
+    }
+
+    fn roles_and_contents(messages: &[ChatMessage]) -> Vec<(String, String)> {
+        messages.iter().map(|m| (m.role.clone(), m.content.clone())).collect()
+    }
+
+    #[test]
+    fn chat_messages_put_history_between_few_shots_and_question() {
+        use crate::chat_history::ChatTurn;
+        let history = vec![ChatTurn::new("user", "earlier q"), ChatTurn::new("assistant", "earlier a")];
+        let messages = build_chat_messages(
+            "SYS",
+            vec![("shot q".to_string(), "shot a".to_string())],
+            &history,
+            "now".to_string(),
+            Some(vec!["img".to_string()]),
+        );
+        let pairs: Vec<(String, String)> = [
+            ("system", "SYS"), ("user", "shot q"), ("assistant", "shot a"),
+            ("user", "earlier q"), ("assistant", "earlier a"), ("user", "now"),
+        ]
+        .iter()
+        .map(|(r, c)| (r.to_string(), c.to_string()))
+        .collect();
+        assert_eq!(roles_and_contents(&messages), pairs);
+        // Images ride only on the final question, never on history turns.
+        assert!(messages[..5].iter().all(|m| m.images.is_none()));
+        assert_eq!(messages[5].images, Some(vec!["img".to_string()]));
+    }
+
+    #[test]
+    fn empty_history_gives_the_pre_memory_message_list() {
+        // The list chat_completion built before conversation memory existed.
+        let expected: Vec<(String, String)> = [
+            ("system", "SYS"), ("user", "q1"), ("assistant", "a1"),
+            ("user", "q2"), ("assistant", "a2"), ("user", "question"),
+        ]
+        .iter()
+        .map(|(r, c)| (r.to_string(), c.to_string()))
+        .collect();
+        let shots = vec![("q1".to_string(), "a1".to_string()), ("q2".to_string(), "a2".to_string())];
+        let got = build_chat_messages("SYS", shots, &[], "question".to_string(), None);
+        assert_eq!(roles_and_contents(&got), expected);
+        // No system prompt and no shots: just the question.
+        let bare = build_chat_messages("", vec![], &[], "q".to_string(), None);
+        assert_eq!(roles_and_contents(&bare), vec![("user".to_string(), "q".to_string())]);
+    }
+
+    /// Live check against the local daemon (127.0.0.1 only). Ignored by default:
+    /// `cargo test --lib live_chat_history_reaches_the_model -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_chat_history_reaches_the_model() {
+        use crate::chat_history::{sanitize_history, ChatTurn};
+        let model = "qwen3:4b";
+        let system = "You are a helpful assistant. Answer briefly.";
+        let question = "What is my project codename? Answer with the codename only.";
+        let history = sanitize_history(&[
+            ChatTurn::new("user", "My project codename is BLUEHERON. Just acknowledge."),
+            ChatTurn::new("assistant", "Acknowledged."),
+        ]);
+        assert_eq!(history.len(), 2);
+
+        let with = chat_completion(model, system, question, None, None, None, &history)
+            .await
+            .expect("local daemon answered (with history)");
+        println!("WITH HISTORY  -> {:?}", with.text);
+        let without = chat_completion(model, system, question, None, None, None, &[])
+            .await
+            .expect("local daemon answered (empty history)");
+        println!("EMPTY HISTORY -> {:?}", without.text);
+
+        assert!(with.text.to_lowercase().contains("blueheron"), "history did not reach the model");
+        assert!(!without.text.to_lowercase().contains("blueheron"), "control leaked the codename");
     }
 }

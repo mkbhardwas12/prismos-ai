@@ -39,6 +39,7 @@ pub async fn execute_collaboration(
     app_dir: &Path,
     app_handle: tauri::AppHandle,
     model: &str,
+    history: &[crate::chat_history::ChatTurn],
 ) -> Result<
     (RefractiveResult, CollaborationSession, Option<super::langgraph_workflow::WorkflowState>),
     Box<dyn std::error::Error + Send + Sync>,
@@ -55,6 +56,7 @@ pub async fn execute_collaboration(
         app_dir,
         app_handle,
         model,
+        history,
     )
     .await?;
 

@@ -117,6 +117,25 @@ describe("chat request routing", () => {
     const order = call.mock.calls.map(([command]) => command);
     expect(order.indexOf("issue_answer_receipt")).toBeGreaterThan(order.indexOf("refract_intent"));
   });
+  it("sends the previous exchange as history with an ordinary chat message, never the message itself", async () => {
+    const answers = ["Light becomes sugar.", "Because plants need energy."];
+    let i = 0;
+    call.mockImplementation(async (command) => command === "refract_intent"
+      ? JSON.stringify({ response: answers[i++], agent_used: "reasoner", context_nodes: [], edges_reinforced: [], anticipations: [], processing_time_ms: 1200, npu_accelerated: false, intent: { raw: "q", intent_type: "question", entities: [], confidence: 1 } })
+      : "[]");
+    const {result} = renderHook(() => useChat(options()));
+    await act(async () => { await result.current.handleIntent("How does photosynthesis work?"); });
+    expect(result.current.messages[result.current.messages.length - 1]?.content).toContain("\n\n───\n"); // footer is on screen
+    await act(async () => { await result.current.handleIntent("why does that matter?"); });
+    const sent = call.mock.calls.filter(([command]) => command === "refract_intent").map(([, args]) => args as { input: string; history: { role: string; content: string }[] });
+    expect(sent).toHaveLength(2);
+    expect(sent[0].history).toEqual([]);
+    expect(sent[1].history).toEqual([
+      { role: "user", content: "How does photosynthesis work?" },
+      { role: "assistant", content: "Light becomes sugar." },
+    ]);
+    for (const s of sent) expect(s.history.some((t) => t.content === s.input)).toBe(false);
+  });
   it("never contacts the receipt signer when the setting is off", async () => {
     call.mockImplementation(async (command) => command === "refract_intent"
       ? JSON.stringify({ response: "x", agent_used: "reasoner", context_nodes: [], edges_reinforced: [], anticipations: [], processing_time_ms: 1, npu_accelerated: false, intent: { raw: "q", intent_type: "question", entities: [], confidence: 1 } })

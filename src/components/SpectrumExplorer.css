@@ -327,6 +327,35 @@
   font-size: 11px;
 }
 
+/* Connections and passages open in the detail pane */
+.connection-open {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: var(--text-secondary);
+}
+
+.connection-open:hover,
+.connection-open:focus-visible {
+  color: var(--color-primary);
+  text-decoration: underline;
+}
+
+button.connection-item.connection-open {
+  width: 100%;
+  padding: 6px 0;
+}
+
+.detail-passages summary {
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+  margin-bottom: 6px;
+}
+
 .detail-id {
   font-size: 10px;
   color: var(--text-muted);

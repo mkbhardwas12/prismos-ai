@@ -137,6 +137,23 @@ pub struct SpectrumGraph {
     conn: Connection,
 }
 
+/// Below this cosine similarity a semantic-only library hit is topic drift, not
+/// meaning. Measured 2026-11-22 with nomic-embed-text on a fed graph (2,805
+/// chunks): the expected source chunk scored >= 0.544 for every eval question
+/// (medians 0.65-0.72), off-topic questions peaked at 0.38-0.44 and keyboard
+/// gibberish at 0.51.
+pub const LIBRARY_SEMANTIC_FLOOR: f64 = 0.52;
+
+/// Reciprocal-rank-fusion constant (the usual 60): ranks, not raw scores, are
+/// fused, so keyword weights and cosine values never need calibrating.
+const RRF_K: f64 = 60.0;
+
+/// Text a node is embedded from. One recipe for the per-query backfill and the
+/// on-demand bulk backfill, so vectors in one graph are always comparable.
+pub fn embedding_text(label: &str, content: &str) -> String {
+    format!("{label}\n{content}").chars().take(2000).collect()
+}
+
 /// Stable id of the `document` node for an imported source. Chunk nodes are
 /// `{document_node_id}-chunk-{index}`. Kept as one function so other modules
 /// (e.g. knowledge-drift detection) never re-derive the formula.
@@ -668,6 +685,69 @@ impl SpectrumGraph {
         Ok(nodes)
     }
 
+    /// The list the UI reloads after every message: every node except raw
+    /// document passages (`doc_chunk`), superseded passages
+    /// (`doc_chunk_retired`) and legacy generated cards (`suggestion`).
+    /// Same shape and order as [`Self::get_all_nodes`]. `connections` only
+    /// holds ids that are also in this list, so the UI never receives an id it
+    /// cannot resolve. Passages stay reachable by id (`get_node`), through a
+    /// document's edges (`get_connections`) and through search; nothing is
+    /// removed from the graph. Reads only: no access counts change.
+    pub fn get_memory_nodes(
+        &self,
+    ) -> Result<Vec<SpectrumNode>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, label, content, node_type,
+                    COALESCE(layer, 'context'), COALESCE(access_count, 0),
+                    COALESCE(last_accessed, updated_at), created_at, updated_at
+             FROM nodes
+             WHERE node_type NOT IN ('suggestion', 'doc_chunk', 'doc_chunk_retired')
+             ORDER BY updated_at DESC, id",
+        )?;
+
+        let mut nodes: Vec<SpectrumNode> = stmt
+            .query_map([], |row| {
+                Ok(SpectrumNode {
+                    id: row.get(0)?,
+                    label: row.get(1)?,
+                    content: row.get(2)?,
+                    node_type: row.get(3)?,
+                    layer: row.get(4)?,
+                    access_count: row.get(5)?,
+                    last_accessed: row.get(6)?,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                    connections: vec![],
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if nodes.is_empty() {
+            return Ok(nodes);
+        }
+
+        let kept: HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let mut edge_stmt = self.conn.prepare("SELECT source_id, target_id FROM edges ORDER BY id")?;
+        let mut rows = edge_stmt.query([])?;
+        let mut conn_map: HashMap<String, Vec<String>> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let src: String = row.get(0)?;
+            let tgt: String = row.get(1)?;
+            if kept.contains(&src) && kept.contains(&tgt) {
+                conn_map.entry(src.clone()).or_default().push(tgt.clone());
+                conn_map.entry(tgt).or_default().push(src);
+            }
+        }
+        for node in &mut nodes {
+            if let Some(conns) = conn_map.remove(&node.id) {
+                node.connections = conns;
+                node.connections.sort();
+                node.connections.dedup();
+            }
+        }
+        Ok(nodes)
+    }
+
     /// Get a single node by ID, incrementing access count (closed-loop signal)
     pub fn get_node(
         &self,
@@ -1029,6 +1109,19 @@ impl SpectrumGraph {
         intent_type: &str,
         entities: &[String],
     ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
+        self.query_intent_logged(raw_input, raw_input, intent_type, entities)
+    }
+
+    /// [`query_intent`] that searches with `raw_input` but records `log_input`
+    /// in the intent log — a follow-up searches with the previous question in
+    /// front, while the log keeps only what the user actually asked.
+    pub fn query_intent_logged(
+        &self,
+        raw_input: &str,
+        log_input: &str,
+        intent_type: &str,
+        entities: &[String],
+    ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
         let now = Utc::now().to_rfc3339();
 
         // Log this intent for pattern mining
@@ -1036,7 +1129,7 @@ impl SpectrumGraph {
         self.conn.execute(
             "INSERT INTO intent_log (id, raw_input, intent_type, matched_nodes, confidence, created_at)
              VALUES (?1, ?2, ?3, '[]', 0.0, ?4)",
-            params![log_id, raw_input, intent_type, now],
+            params![log_id, log_input, intent_type, now],
         )?;
 
         let search_terms = Self::search_terms(raw_input, entities);
@@ -1230,7 +1323,7 @@ impl SpectrumGraph {
     /// of four characters or more that are not stop words, with punctuation
     /// trimmed from both ends. A pasted page can hold hundreds of words; the
     /// longest 24 carry the most specific meaning and keep the scan bounded.
-    fn search_terms(raw_input: &str, entities: &[String]) -> Vec<String> {
+    pub(crate) fn search_terms(raw_input: &str, entities: &[String]) -> Vec<String> {
         let mut search_terms: Vec<String> = entities.to_vec();
         // Filter: only words ≥ 4 chars and not in stop list (avoids noisy matches)
         let stop_words: &[&str] = &[
@@ -1263,7 +1356,7 @@ impl SpectrumGraph {
             }
         }
         if search_terms.len() > 24 {
-            search_terms.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+            search_terms.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
             search_terms.truncate(24);
         }
         search_terms
@@ -2060,6 +2153,135 @@ impl SpectrumGraph {
     }
 
     /// Get a node without incrementing access count (internal use only)
+    /// Cosine nearest neighbours among document passages only (`doc_chunk`;
+    /// retired chunks and every other node type are excluded).
+    pub fn vector_search_doc_chunks(
+        &self,
+        query_embedding: &[f64],
+        top_k: usize,
+    ) -> Result<Vec<(String, f64)>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, embedding FROM nodes WHERE embedding IS NOT NULL AND node_type = 'doc_chunk'",
+        )?;
+        let mut results: Vec<(String, f64)> = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter_map(|(id, bytes)| {
+                if bytes.is_empty() {
+                    return None;
+                }
+                let (chunks, _) = bytes.as_chunks::<8>();
+                let embedding: Vec<f64> = chunks.iter().map(|c| f64::from_le_bytes(*c)).collect();
+                (embedding.len() == query_embedding.len())
+                    .then(|| (id, cosine_similarity(query_embedding, &embedding)))
+            })
+            .collect();
+        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        results.truncate(top_k);
+        Ok(results)
+    }
+
+    /// Library retrieval: keyword passages (`query_doc_chunks`) fused with the
+    /// question's semantic neighbours by reciprocal rank. Keyword ranking alone
+    /// is diluted once thousands of chunks share a vocabulary (on a fed graph it
+    /// found the expected SAP pack passage for 36/39 eval questions; fused,
+    /// 39/39). Without an embedding this is exactly `query_doc_chunks`.
+    pub fn query_doc_chunks_hybrid(
+        &self,
+        raw_input: &str,
+        limit: usize,
+        query_embedding: Option<&[f64]>,
+    ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(qe) = query_embedding else {
+            return self.query_doc_chunks(raw_input, limit);
+        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pool = limit.saturating_mul(3);
+        let keyword = self.query_doc_chunks(raw_input, pool)?;
+        let semantic: Vec<(String, f64)> = self
+            .vector_search_doc_chunks(qe, pool)?
+            .into_iter()
+            .filter(|(_, sim)| *sim >= LIBRARY_SEMANTIC_FLOOR)
+            .collect();
+
+        let mut fused: HashMap<String, f64> = HashMap::new();
+        for (rank, hit) in keyword.iter().enumerate() {
+            *fused.entry(hit.node.id.clone()).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+        for (rank, (id, _)) in semantic.iter().enumerate() {
+            *fused.entry(id.clone()).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+        let mut ranked: Vec<(String, f64)> = fused.into_iter().collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut keyword_by_id: HashMap<String, IntentQueryResult> =
+            keyword.into_iter().map(|hit| (hit.node.id.clone(), hit)).collect();
+        let mut results = Vec::with_capacity(limit);
+        for (id, score) in ranked {
+            if results.len() == limit {
+                break;
+            }
+            let hit = match keyword_by_id.remove(&id) {
+                Some(mut hit) => {
+                    hit.relevance_score = score;
+                    hit
+                }
+                None => match self.get_node_without_access(&id)? {
+                    Some(node) => IntentQueryResult { relevance_score: score, path_strength: 0.0, temporal_boost: 0.0, node },
+                    None => continue,
+                },
+            };
+            results.push(hit);
+        }
+        Ok(results)
+    }
+
+    /// How many nodes the embedding backfill would still have to embed (same
+    /// selection as `nodes_missing_embedding`).
+    pub fn count_nodes_missing_embedding(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nodes
+             WHERE (embedding IS NULL OR length(embedding) = 0)
+               AND node_type NOT IN ('suggestion', 'doc_chunk_retired')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// Dimension of the vectors already stored in this graph (None when empty).
+    /// New vectors must match it, or cosine search would compare unlike spaces.
+    pub fn stored_embedding_dimension(&self) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+        let bytes: Option<i64> = self.conn.query_row(
+            "SELECT length(embedding) FROM nodes WHERE embedding IS NOT NULL AND length(embedding) > 0 LIMIT 1",
+            [],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(bytes.map(|b| b as usize / 8))
+    }
+
+    /// Retire the single-node, 4 KB "Local file" preview an older indexer wrote
+    /// for `path`, once the file has been re-indexed as full-text chunks. The node
+    /// is kept (reversible) but typed `doc_chunk_retired`, which every retrieval
+    /// path already excludes, so the stale preview stops competing with the full
+    /// document. Matches the exact `Path:` header line only.
+    pub fn retire_legacy_file_preview(
+        &self,
+        path: &str,
+    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let path_line = format!("\nPath: {path}\n");
+        let changed = self.conn.execute(
+            "UPDATE nodes SET node_type = 'doc_chunk_retired', layer = 'ephemeral', updated_at = ?1
+             WHERE node_type = 'document' AND content LIKE 'Local file: %' AND instr(content, ?2) > 0",
+            params![Utc::now().to_rfc3339(), path_line],
+        )?;
+        Ok(changed)
+    }
+
     /// Read a node without touching `access_count` / `last_accessed` — for
     /// analysis passes that must not distort the graph's usage signal.
     pub fn peek_node(
@@ -2433,7 +2655,20 @@ impl SpectrumGraph {
         entities: &[String],
         query_embedding: Option<&[f64]>,
     ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut results = self.query_intent(raw_input, intent_type, entities)?;
+        self.query_intent_hybrid_logged(raw_input, raw_input, intent_type, entities, query_embedding)
+    }
+
+    /// [`query_intent_hybrid`] that searches with `raw_input` but records
+    /// `log_input` in the intent log (see [`query_intent_logged`]).
+    pub fn query_intent_hybrid_logged(
+        &self,
+        raw_input: &str,
+        log_input: &str,
+        intent_type: &str,
+        entities: &[String],
+        query_embedding: Option<&[f64]>,
+    ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut results = self.query_intent_logged(raw_input, log_input, intent_type, entities)?;
         let Some(qe) = query_embedding else {
             return Ok(results);
         };
@@ -3938,6 +4173,40 @@ impl SpectrumGraph {
 mod tests {
     use super::*;
 
+    fn unit(v: &[f64]) -> Vec<f64> {
+        let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v.iter().map(|x| x / n).collect()
+    }
+
+    #[test]
+    fn hybrid_library_search_fuses_keyword_and_semantic_and_respects_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = SpectrumGraph::new(dir.path()).unwrap();
+        let chunks = |source: &str, text: &str| {
+            g.index_document_source(source, &[SourceDocumentChunk { content: text.into(), char_start: 0, char_end: text.chars().count() }]).unwrap()[0].clone()
+        };
+        // Many chunks share the keyword "patch"; the right one says it in other words.
+        let noise: Vec<String> = (0..12).map(|i| chunks(&format!("handoff-{i}.md"), &format!("patch {i} applied to the patch queue patch notes"))).collect();
+        let target = chunks("sap-basis-security.md", "SAP publishes security notes on the second Tuesday of every month.");
+        let off_topic = chunks("bread.md", "Sourdough needs a long cold proof.");
+        for id in &noise { g.set_node_embedding(id, &unit(&[1.0, 0.0, 0.0])).unwrap(); }
+        g.set_node_embedding(&target, &unit(&[0.0, 1.0, 0.05])).unwrap();
+        g.set_node_embedding(&off_topic, &unit(&[0.0, 0.2, 1.0])).unwrap();
+        let question = unit(&[0.05, 1.0, 0.0]);
+
+        let keyword_only = g.query_doc_chunks_hybrid("when is SAP patch day", 4, None).unwrap();
+        assert!(keyword_only.iter().all(|h| h.node.id != target), "keyword ranking alone is drowned by the noise");
+        let fused = g.query_doc_chunks_hybrid("when is SAP patch day", 4, Some(&question)).unwrap();
+        assert_eq!(fused.len(), 4);
+        assert!(fused.iter().any(|h| h.node.id == target), "the semantic neighbour must be fused in");
+        assert!(fused.iter().all(|h| h.node.id != off_topic), "below the floor stays out");
+        // Nothing matches either way → nothing returned (no junk from vectors alone).
+        let nothing = g.query_doc_chunks_hybrid("football", 4, Some(&unit(&[0.0, 0.0, -1.0]))).unwrap();
+        assert!(nothing.is_empty());
+        // Vectors of another dimension never compare.
+        assert!(g.vector_search_doc_chunks(&[1.0, 0.0], 5).unwrap().is_empty());
+    }
+
     /// Create a SpectrumGraph backed by a temp directory (auto-cleaned)
     fn test_graph() -> (SpectrumGraph, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
@@ -4111,6 +4380,139 @@ mod tests {
         // At least one node should have connections populated
         let connected = nodes.iter().any(|n| !n.connections.is_empty());
         assert!(connected, "connections not populated in get_all_nodes");
+    }
+
+    fn memory_fixture() -> (SpectrumGraph, tempfile::TempDir, Vec<String>) {
+        let (g, dir) = test_graph();
+        let chunks = vec![
+            SourceDocumentChunk { content: "first passage".into(), char_start: 0, char_end: 13 },
+            SourceDocumentChunk { content: "second passage".into(), char_start: 13, char_end: 27 },
+            SourceDocumentChunk { content: "third passage".into(), char_start: 27, char_end: 40 },
+        ];
+        let ids = g.index_document_source("fixture.md", &chunks).unwrap();
+        // Re-index with two chunks: the third becomes doc_chunk_retired.
+        g.index_document_source("fixture.md", &chunks[..2]).unwrap();
+        (g, dir, ids)
+    }
+
+    #[test]
+    fn test_get_memory_nodes_excludes_exactly_passages_and_suggestions() {
+        let (g, _dir, chunk_ids) = memory_fixture();
+        let kept_types = ["learning", "entity", "work", "conversation", "reference", "note"];
+        let mut kept_ids = Vec::new();
+        for t in kept_types {
+            kept_ids.push(g.add_node(&format!("A {t}"), &format!("long {t} body ").repeat(50), t).unwrap().id);
+        }
+        let suggestion = g.add_node("Card", "generated card", "suggestion").unwrap();
+        let doc_id = document_node_id("fixture.md");
+        assert_eq!(g.get_node_without_access(&chunk_ids[2]).unwrap().unwrap().node_type, "doc_chunk_retired");
+
+        let all = g.get_all_nodes().unwrap();
+        let memory = g.get_memory_nodes().unwrap();
+        let memory_ids: HashSet<&str> = memory.iter().map(|n| n.id.as_str()).collect();
+
+        // Exactly the three types are gone; every other node is kept.
+        let expected: Vec<&SpectrumNode> = all.iter()
+            .filter(|n| !matches!(n.node_type.as_str(), "suggestion" | "doc_chunk" | "doc_chunk_retired"))
+            .collect();
+        assert_eq!(memory.len(), expected.len());
+        assert_eq!(memory.len(), kept_types.len() + 1, "six kept types plus the document node");
+        assert!(memory_ids.contains(doc_id.as_str()));
+        for id in &kept_ids { assert!(memory_ids.contains(id.as_str())); }
+        assert!(!memory_ids.contains(suggestion.id.as_str()));
+        for id in &chunk_ids { assert!(!memory_ids.contains(id.as_str())); }
+
+        // Same order as the full list, full content, same fields.
+        let expected_order: Vec<&str> = expected.iter().map(|n| n.id.as_str()).collect();
+        let actual_order: Vec<&str> = memory.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(actual_order, expected_order);
+        for (m, e) in memory.iter().zip(expected.iter()) {
+            assert_eq!(m.content, e.content);
+            assert_eq!(m.label, e.label);
+            assert_eq!(m.access_count, e.access_count);
+        }
+    }
+
+    #[test]
+    fn test_get_memory_nodes_connections_only_point_inside_the_list() {
+        let (g, _dir, chunk_ids) = memory_fixture();
+        let a = g.add_node("A", "a", "learning").unwrap();
+        let b = g.add_node("B", "b", "entity").unwrap();
+        let card = g.add_node("Card", "c", "suggestion").unwrap();
+        let doc_id = document_node_id("fixture.md");
+        g.add_edge(&a.id, &b.id, "related", 1.0).unwrap();
+        g.add_edge(&a.id, &card.id, "related", 1.0).unwrap();
+        g.add_edge(&a.id, &chunk_ids[0], "cites", 1.0).unwrap();
+        g.add_edge(&doc_id, &a.id, "mentions", 1.0).unwrap();
+
+        let memory = g.get_memory_nodes().unwrap();
+        let ids: HashSet<&str> = memory.iter().map(|n| n.id.as_str()).collect();
+        for n in &memory {
+            for c in &n.connections { assert!(ids.contains(c.as_str()), "dangling connection {c}"); }
+        }
+        let find = |id: &str| memory.iter().find(|n| n.id == id).unwrap();
+        let mut want_a = vec![b.id.clone(), doc_id.clone()];
+        want_a.sort();
+        assert_eq!(find(&a.id).connections, want_a);
+        assert_eq!(find(&b.id).connections, vec![a.id.clone()]);
+        // The document's has_chunk edges point at passages, which are not listed.
+        assert_eq!(find(&doc_id).connections, vec![a.id.clone()]);
+        // The edges themselves are untouched and still reachable per node.
+        assert_eq!(g.get_connections(&doc_id).unwrap().iter().filter(|e| e.relation == "has_chunk").count(), 2);
+
+        // get_all_nodes is unchanged: it still reports every edge end.
+        let all = g.get_all_nodes().unwrap();
+        let full_a = all.iter().find(|n| n.id == a.id).unwrap();
+        assert_eq!(full_a.connections.len(), 4);
+        assert_eq!(all.len(), memory.len() + chunk_ids.len() + 1);
+    }
+
+    #[test]
+    fn test_get_memory_nodes_json_is_at_least_10x_smaller_on_a_passage_heavy_graph() {
+        let (g, _dir) = test_graph();
+        for i in 0..50 {
+            g.add_node(&format!("Note {i}"), &format!("An ordinary note number {i} with a short body."), "note").unwrap();
+        }
+        let passage: String = "lorem ipsum dolor sit amet ".repeat(80).chars().take(2000).collect();
+        let chunks: Vec<SourceDocumentChunk> = (0..300).map(|i| SourceDocumentChunk {
+            content: passage.clone(), char_start: i * 2000, char_end: (i + 1) * 2000,
+        }).collect();
+        g.index_document_source("synthetic.md", &chunks).unwrap();
+        for i in 0..1000 {
+            g.add_node(&format!("Card {i}"), &format!("Generated suggestion card number {i} with some explanatory text"), "suggestion").unwrap();
+        }
+        let full = serde_json::to_string(&g.get_all_nodes().unwrap()).unwrap();
+        let memory = serde_json::to_string(&g.get_memory_nodes().unwrap()).unwrap();
+        assert!(full.len() >= 10 * memory.len(), "full {} bytes vs memory {} bytes", full.len(), memory.len());
+        assert_eq!(g.get_memory_nodes().unwrap().len(), 51);
+    }
+
+    /// Measurement on a COPY of a real graph. Prints counts, sizes and timings
+    /// only, never node text. Run with PRISMOS_BENCH_APP_DIR set and --ignored.
+    #[test]
+    #[ignore]
+    fn bench_memory_nodes_vs_all_nodes_on_a_graph_copy() {
+        let dir = std::env::var("PRISMOS_BENCH_APP_DIR").expect("set PRISMOS_BENCH_APP_DIR to a directory holding a COPY of spectrum_graph.db");
+        let g = SpectrumGraph::new(Path::new(&dir)).unwrap();
+        let measure = |name: &str, read: &dyn Fn() -> Vec<SpectrumNode>| {
+            let mut times = Vec::new();
+            let mut count = 0;
+            let mut bytes = 0;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let nodes = read();
+                let json = serde_json::to_string(&nodes).unwrap();
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                count = nodes.len();
+                bytes = json.len();
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("{name:<16} nodes={count:>6}  json_bytes={bytes:>10}  median_ms(read+serialize, 5 runs)={:.1}", times[2]);
+            bytes
+        };
+        let full = measure("get_all_nodes", &|| g.get_all_nodes().unwrap());
+        let memory = measure("get_memory_nodes", &|| g.get_memory_nodes().unwrap());
+        println!("size ratio: {:.1}x smaller", full as f64 / memory.max(1) as f64);
     }
 
     // ─── Edge Operations ───────────────────────────────────────────────────
@@ -5268,6 +5670,21 @@ mod tests {
     }
 
     // ─── Recent Intents ────────────────────────────────────────────────────
+
+    #[test]
+    fn follow_up_retrieval_logs_only_the_users_own_words() {
+        let (g, _dir) = test_graph();
+        g.query_intent_hybrid_logged(
+            "How does photosynthesis work? why does that matter?",
+            "why does that matter?",
+            "Query",
+            &[],
+            None,
+        )
+        .unwrap();
+        let logged: Vec<String> = g.get_recent_intents(1).unwrap().into_iter().map(|r| r.0).collect();
+        assert_eq!(logged, vec!["why does that matter?".to_string()]);
+    }
 
     #[test]
     fn test_get_recent_intents() {

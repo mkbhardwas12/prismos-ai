@@ -1109,6 +1109,19 @@ impl SpectrumGraph {
         intent_type: &str,
         entities: &[String],
     ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
+        self.query_intent_logged(raw_input, raw_input, intent_type, entities)
+    }
+
+    /// [`query_intent`] that searches with `raw_input` but records `log_input`
+    /// in the intent log — a follow-up searches with the previous question in
+    /// front, while the log keeps only what the user actually asked.
+    pub fn query_intent_logged(
+        &self,
+        raw_input: &str,
+        log_input: &str,
+        intent_type: &str,
+        entities: &[String],
+    ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
         let now = Utc::now().to_rfc3339();
 
         // Log this intent for pattern mining
@@ -1116,7 +1129,7 @@ impl SpectrumGraph {
         self.conn.execute(
             "INSERT INTO intent_log (id, raw_input, intent_type, matched_nodes, confidence, created_at)
              VALUES (?1, ?2, ?3, '[]', 0.0, ?4)",
-            params![log_id, raw_input, intent_type, now],
+            params![log_id, log_input, intent_type, now],
         )?;
 
         let search_terms = Self::search_terms(raw_input, entities);
@@ -1310,7 +1323,7 @@ impl SpectrumGraph {
     /// of four characters or more that are not stop words, with punctuation
     /// trimmed from both ends. A pasted page can hold hundreds of words; the
     /// longest 24 carry the most specific meaning and keep the scan bounded.
-    fn search_terms(raw_input: &str, entities: &[String]) -> Vec<String> {
+    pub(crate) fn search_terms(raw_input: &str, entities: &[String]) -> Vec<String> {
         let mut search_terms: Vec<String> = entities.to_vec();
         // Filter: only words ≥ 4 chars and not in stop list (avoids noisy matches)
         let stop_words: &[&str] = &[
@@ -2642,7 +2655,20 @@ impl SpectrumGraph {
         entities: &[String],
         query_embedding: Option<&[f64]>,
     ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut results = self.query_intent(raw_input, intent_type, entities)?;
+        self.query_intent_hybrid_logged(raw_input, raw_input, intent_type, entities, query_embedding)
+    }
+
+    /// [`query_intent_hybrid`] that searches with `raw_input` but records
+    /// `log_input` in the intent log (see [`query_intent_logged`]).
+    pub fn query_intent_hybrid_logged(
+        &self,
+        raw_input: &str,
+        log_input: &str,
+        intent_type: &str,
+        entities: &[String],
+        query_embedding: Option<&[f64]>,
+    ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut results = self.query_intent_logged(raw_input, log_input, intent_type, entities)?;
         let Some(qe) = query_embedding else {
             return Ok(results);
         };
@@ -5644,6 +5670,21 @@ mod tests {
     }
 
     // ─── Recent Intents ────────────────────────────────────────────────────
+
+    #[test]
+    fn follow_up_retrieval_logs_only_the_users_own_words() {
+        let (g, _dir) = test_graph();
+        g.query_intent_hybrid_logged(
+            "How does photosynthesis work? why does that matter?",
+            "why does that matter?",
+            "Query",
+            &[],
+            None,
+        )
+        .unwrap();
+        let logged: Vec<String> = g.get_recent_intents(1).unwrap().into_iter().map(|r| r.0).collect();
+        assert_eq!(logged, vec!["why does that matter?".to_string()]);
+    }
 
     #[test]
     fn test_get_recent_intents() {

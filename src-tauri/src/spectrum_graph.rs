@@ -137,6 +137,23 @@ pub struct SpectrumGraph {
     conn: Connection,
 }
 
+/// Below this cosine similarity a semantic-only library hit is topic drift, not
+/// meaning. Measured 2026-11-22 with nomic-embed-text on a fed graph (2,805
+/// chunks): the expected source chunk scored >= 0.544 for every eval question
+/// (medians 0.65-0.72), off-topic questions peaked at 0.38-0.44 and keyboard
+/// gibberish at 0.51.
+pub const LIBRARY_SEMANTIC_FLOOR: f64 = 0.52;
+
+/// Reciprocal-rank-fusion constant (the usual 60): ranks, not raw scores, are
+/// fused, so keyword weights and cosine values never need calibrating.
+const RRF_K: f64 = 60.0;
+
+/// Text a node is embedded from. One recipe for the per-query backfill and the
+/// on-demand bulk backfill, so vectors in one graph are always comparable.
+pub fn embedding_text(label: &str, content: &str) -> String {
+    format!("{label}\n{content}").chars().take(2000).collect()
+}
+
 /// Stable id of the `document` node for an imported source. Chunk nodes are
 /// `{document_node_id}-chunk-{index}`. Kept as one function so other modules
 /// (e.g. knowledge-drift detection) never re-derive the formula.
@@ -2060,6 +2077,135 @@ impl SpectrumGraph {
     }
 
     /// Get a node without incrementing access count (internal use only)
+    /// Cosine nearest neighbours among document passages only (`doc_chunk`;
+    /// retired chunks and every other node type are excluded).
+    pub fn vector_search_doc_chunks(
+        &self,
+        query_embedding: &[f64],
+        top_k: usize,
+    ) -> Result<Vec<(String, f64)>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, embedding FROM nodes WHERE embedding IS NOT NULL AND node_type = 'doc_chunk'",
+        )?;
+        let mut results: Vec<(String, f64)> = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter_map(|(id, bytes)| {
+                if bytes.is_empty() {
+                    return None;
+                }
+                let (chunks, _) = bytes.as_chunks::<8>();
+                let embedding: Vec<f64> = chunks.iter().map(|c| f64::from_le_bytes(*c)).collect();
+                (embedding.len() == query_embedding.len())
+                    .then(|| (id, cosine_similarity(query_embedding, &embedding)))
+            })
+            .collect();
+        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        results.truncate(top_k);
+        Ok(results)
+    }
+
+    /// Library retrieval: keyword passages (`query_doc_chunks`) fused with the
+    /// question's semantic neighbours by reciprocal rank. Keyword ranking alone
+    /// is diluted once thousands of chunks share a vocabulary (on a fed graph it
+    /// found the expected SAP pack passage for 36/39 eval questions; fused,
+    /// 39/39). Without an embedding this is exactly `query_doc_chunks`.
+    pub fn query_doc_chunks_hybrid(
+        &self,
+        raw_input: &str,
+        limit: usize,
+        query_embedding: Option<&[f64]>,
+    ) -> Result<Vec<IntentQueryResult>, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(qe) = query_embedding else {
+            return self.query_doc_chunks(raw_input, limit);
+        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let pool = limit.saturating_mul(3);
+        let keyword = self.query_doc_chunks(raw_input, pool)?;
+        let semantic: Vec<(String, f64)> = self
+            .vector_search_doc_chunks(qe, pool)?
+            .into_iter()
+            .filter(|(_, sim)| *sim >= LIBRARY_SEMANTIC_FLOOR)
+            .collect();
+
+        let mut fused: HashMap<String, f64> = HashMap::new();
+        for (rank, hit) in keyword.iter().enumerate() {
+            *fused.entry(hit.node.id.clone()).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+        for (rank, (id, _)) in semantic.iter().enumerate() {
+            *fused.entry(id.clone()).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+        let mut ranked: Vec<(String, f64)> = fused.into_iter().collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut keyword_by_id: HashMap<String, IntentQueryResult> =
+            keyword.into_iter().map(|hit| (hit.node.id.clone(), hit)).collect();
+        let mut results = Vec::with_capacity(limit);
+        for (id, score) in ranked {
+            if results.len() == limit {
+                break;
+            }
+            let hit = match keyword_by_id.remove(&id) {
+                Some(mut hit) => {
+                    hit.relevance_score = score;
+                    hit
+                }
+                None => match self.get_node_without_access(&id)? {
+                    Some(node) => IntentQueryResult { relevance_score: score, path_strength: 0.0, temporal_boost: 0.0, node },
+                    None => continue,
+                },
+            };
+            results.push(hit);
+        }
+        Ok(results)
+    }
+
+    /// How many nodes the embedding backfill would still have to embed (same
+    /// selection as `nodes_missing_embedding`).
+    pub fn count_nodes_missing_embedding(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nodes
+             WHERE (embedding IS NULL OR length(embedding) = 0)
+               AND node_type NOT IN ('suggestion', 'doc_chunk_retired')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// Dimension of the vectors already stored in this graph (None when empty).
+    /// New vectors must match it, or cosine search would compare unlike spaces.
+    pub fn stored_embedding_dimension(&self) -> Result<Option<usize>, Box<dyn std::error::Error + Send + Sync>> {
+        let bytes: Option<i64> = self.conn.query_row(
+            "SELECT length(embedding) FROM nodes WHERE embedding IS NOT NULL AND length(embedding) > 0 LIMIT 1",
+            [],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(bytes.map(|b| b as usize / 8))
+    }
+
+    /// Retire the single-node, 4 KB "Local file" preview an older indexer wrote
+    /// for `path`, once the file has been re-indexed as full-text chunks. The node
+    /// is kept (reversible) but typed `doc_chunk_retired`, which every retrieval
+    /// path already excludes, so the stale preview stops competing with the full
+    /// document. Matches the exact `Path:` header line only.
+    pub fn retire_legacy_file_preview(
+        &self,
+        path: &str,
+    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let path_line = format!("\nPath: {path}\n");
+        let changed = self.conn.execute(
+            "UPDATE nodes SET node_type = 'doc_chunk_retired', layer = 'ephemeral', updated_at = ?1
+             WHERE node_type = 'document' AND content LIKE 'Local file: %' AND instr(content, ?2) > 0",
+            params![Utc::now().to_rfc3339(), path_line],
+        )?;
+        Ok(changed)
+    }
+
     /// Read a node without touching `access_count` / `last_accessed` — for
     /// analysis passes that must not distort the graph's usage signal.
     pub fn peek_node(
@@ -3937,6 +4083,40 @@ impl SpectrumGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unit(v: &[f64]) -> Vec<f64> {
+        let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v.iter().map(|x| x / n).collect()
+    }
+
+    #[test]
+    fn hybrid_library_search_fuses_keyword_and_semantic_and_respects_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = SpectrumGraph::new(dir.path()).unwrap();
+        let chunks = |source: &str, text: &str| {
+            g.index_document_source(source, &[SourceDocumentChunk { content: text.into(), char_start: 0, char_end: text.chars().count() }]).unwrap()[0].clone()
+        };
+        // Many chunks share the keyword "patch"; the right one says it in other words.
+        let noise: Vec<String> = (0..12).map(|i| chunks(&format!("handoff-{i}.md"), &format!("patch {i} applied to the patch queue patch notes"))).collect();
+        let target = chunks("sap-basis-security.md", "SAP publishes security notes on the second Tuesday of every month.");
+        let off_topic = chunks("bread.md", "Sourdough needs a long cold proof.");
+        for id in &noise { g.set_node_embedding(id, &unit(&[1.0, 0.0, 0.0])).unwrap(); }
+        g.set_node_embedding(&target, &unit(&[0.0, 1.0, 0.05])).unwrap();
+        g.set_node_embedding(&off_topic, &unit(&[0.0, 0.2, 1.0])).unwrap();
+        let question = unit(&[0.05, 1.0, 0.0]);
+
+        let keyword_only = g.query_doc_chunks_hybrid("when is SAP patch day", 4, None).unwrap();
+        assert!(keyword_only.iter().all(|h| h.node.id != target), "keyword ranking alone is drowned by the noise");
+        let fused = g.query_doc_chunks_hybrid("when is SAP patch day", 4, Some(&question)).unwrap();
+        assert_eq!(fused.len(), 4);
+        assert!(fused.iter().any(|h| h.node.id == target), "the semantic neighbour must be fused in");
+        assert!(fused.iter().all(|h| h.node.id != off_topic), "below the floor stays out");
+        // Nothing matches either way → nothing returned (no junk from vectors alone).
+        let nothing = g.query_doc_chunks_hybrid("football", 4, Some(&unit(&[0.0, 0.0, -1.0]))).unwrap();
+        assert!(nothing.is_empty());
+        // Vectors of another dimension never compare.
+        assert!(g.vector_search_doc_chunks(&[1.0, 0.0], 5).unwrap().is_empty());
+    }
 
     /// Create a SpectrumGraph backed by a temp directory (auto-cleaned)
     fn test_graph() -> (SpectrumGraph, tempfile::TempDir) {

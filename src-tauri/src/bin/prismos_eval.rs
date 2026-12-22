@@ -10,7 +10,7 @@
 //!   prismos-eval --questions resources/eval/sap-and-security.jsonl \
 //!     --app-dir /tmp/prismos-eval-app --model qwen3.8:27b --out results.json
 
-use prismos_lib::knowledge_import::{chat_context_labels, retrieve_passages};
+use prismos_lib::knowledge_import::{chat_context_labels, chat_context_labels_hybrid, retrieve_passages, retrieve_passages_hybrid};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -22,7 +22,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 const GENERATE_TIMEOUT: Duration = Duration::from_secs(900);
 
 const USAGE: &str = "Usage: prismos-eval --questions FILE.jsonl [--app-dir DIR] [--mode before|after|both|retrieval]\n\
-                     [--model NAME] [--k 8] [--chars 2000] [--max-tokens 400] [--limit N] [--out FILE.json]\n\
+                     [--model NAME] [--k 8] [--chars 2000] [--max-tokens 400] [--limit N] [--out FILE.json] [--hybrid]\n\
 Each JSONL line: {\"id\": \"...\", \"question\": \"...\", \"expect\": [\"term\", \"spelling a|spelling b\"], \"source\": \"optional.md\"}.\n\
 \"before\" asks the question alone; \"after\" adds passages retrieved from --app-dir (an app directory with an imported pack);\n\
 \"retrieval\" only checks what --app-dir retrieves (no model needed).\n\
@@ -48,6 +48,8 @@ struct Args {
     max_tokens: u32,
     limit: Option<usize>,
     out: Option<PathBuf>,
+    /// Retrieve the way the app does now: keyword + semantic (needs the embedding model).
+    hybrid: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,9 +113,14 @@ fn parse_args(values: impl IntoIterator<Item = String>) -> Result<Option<Args>, 
     let mut mode = None;
     let mut model = std::env::var("PRISMOS_EVAL_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let (mut k, mut chars, mut max_tokens, mut limit, mut out) = (8usize, 2000usize, 400u32, None, None);
+    let mut hybrid = false;
     while let Some(flag) = values.next() {
         if flag == "--help" || flag == "-h" {
             return Ok(None);
+        }
+        if flag == "--hybrid" {
+            hybrid = true;
+            continue;
         }
         let value = values
             .next()
@@ -146,7 +153,10 @@ fn parse_args(values: impl IntoIterator<Item = String>) -> Result<Option<Args>, 
     if mode != Mode::Before && app_dir.is_none() {
         return Err("--mode after, both and retrieval need --app-dir".into());
     }
-    Ok(Some(Args { questions, app_dir, mode, model, k, chars, max_tokens, limit, out }))
+    if hybrid && app_dir.is_none() {
+        return Err("--hybrid needs --app-dir".into());
+    }
+    Ok(Some(Args { questions, app_dir, mode, model, k, chars, max_tokens, limit, out, hybrid }))
 }
 
 fn load_questions(path: &PathBuf) -> Result<Vec<Question>, String> {
@@ -364,14 +374,20 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let up = args.mode == Mode::Retrieval
+    let up = (args.mode == Mode::Retrieval && !args.hybrid)
         || http.get(format!("{OLLAMA}/api/version")).timeout(HEALTH_TIMEOUT).send().await.map(|r| r.status().is_success()).unwrap_or(false);
     if !up {
         eprintln!("error: Ollama is not answering at {OLLAMA}. Start it with `ollama serve`.");
         return ExitCode::from(1);
     }
 
-    println!("prismos-eval · model {} · {} questions · mode {:?}", args.model, questions.len(), args.mode);
+    println!(
+        "prismos-eval · model {} · {} questions · mode {:?} · retrieval {}",
+        args.model,
+        questions.len(),
+        args.mode,
+        if args.hybrid { "hybrid (keyword + semantic)" } else { "keyword" }
+    );
     let mut rows = Vec::new();
     for q in &questions {
         let mut row = Row { id: q.id.clone(), question: q.question.clone(), source: q.source.clone(), passages: Vec::new(), context_recall: None, chat_context: Vec::new(), before: None, after: None };
@@ -387,14 +403,22 @@ async fn main() -> ExitCode {
         }
         if args.mode != Mode::Before {
             let app_dir = args.app_dir.as_ref().expect("checked in parse_args");
-            let passages = match retrieve_passages(app_dir, &q.question, args.k) {
+            let passages = match if args.hybrid {
+                retrieve_passages_hybrid(app_dir, &q.question, args.k).await
+            } else {
+                retrieve_passages(app_dir, &q.question, args.k)
+            } {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::from(1);
                 }
             };
-            row.chat_context = match chat_context_labels(app_dir, &q.question) {
+            row.chat_context = match if args.hybrid {
+                chat_context_labels_hybrid(app_dir, &q.question).await
+            } else {
+                chat_context_labels(app_dir, &q.question)
+            } {
                 Ok(labels) => labels,
                 Err(e) => {
                     eprintln!("error: {e}");

@@ -387,10 +387,7 @@ impl RefractiveEngine {
             const EMBED_BACKFILL_PER_QUERY: usize = 12;
             if let Ok(missing) = graph.nodes_missing_embedding(EMBED_BACKFILL_PER_QUERY) {
                 for (node_id, label, content) in missing {
-                    let text: String = format!("{}\n{}", label, content)
-                        .chars()
-                        .take(2000)
-                        .collect();
+                    let text = crate::spectrum_graph::embedding_text(&label, &content);
                     match crate::ollama_bridge::embed(&text, None).await {
                         Ok(v) => {
                             let _ = graph.set_node_embedding(&node_id, &v);

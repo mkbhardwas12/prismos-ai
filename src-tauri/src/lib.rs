@@ -1184,11 +1184,14 @@ async fn search_spectrum_nodes(db: tauri::State<'_, DbState>, query: String) -> 
 /// the chat uses (rare words count most). Reads the local graph only.
 #[tauri::command]
 async fn search_library_passages(db: tauri::State<'_, DbState>, query: String, limit: Option<usize>) -> Result<String, String> {
+    // Embed the question first (loopback model, no lock held across the await).
+    // Without the embedding model this stays keyword-only, exactly as before.
+    let embedding = ollama_bridge::embed(&query, None).await.ok();
     let graph = db.0.lock().map_err(|e| e.to_string())?;
     // Passages only, ranked among passages: in a large graph the general
     // top 20 can hold no document passages at all.
     let hits = graph
-        .query_doc_chunks(&query, limit.unwrap_or(24).clamp(1, 60))
+        .query_doc_chunks_hybrid(&query, limit.unwrap_or(24).clamp(1, 60), embedding.as_deref())
         .map_err(|e| e.to_string())?;
     let nodes: Vec<_> = hits.into_iter().map(|hit| hit.node).collect();
     serde_json::to_string(&nodes).map_err(|e| e.to_string())

@@ -128,7 +128,7 @@ export default function DailySuggestions({
       {lastRefresh && (
         <div className="daily-suggestions__meta">
           Updated {lastRefresh.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-          {nodes.length > 0 && <> · {nodes.length} nodes</>}
+          {nodes.length > 0 && <> · {nodes.length} {nodes.length !== 1 ? "memories" : "memory"}</>}
         </div>
       )}
     </div>

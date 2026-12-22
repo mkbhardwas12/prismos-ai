@@ -50,7 +50,7 @@ function setupDefaultMocks(briefOverrides: Record<string, unknown> = {}) {
         { id: "s1", title: "Explore ML", description: "Review machine learning notes", category: "learning", confidence: 0.8, action_intent: "Review ML notes", source: "graph" },
       ]);
     }
-    if (cmd === "get_spectrum_nodes") {
+    if (cmd === "get_spectrum_memory_nodes") {
       return JSON.stringify([
         { id: "n1", label: "Machine Learning", facet: "learning", weight: 10, created_at: "2025-01-01T00:00:00Z", updated_at: "2025-01-01T00:00:00Z" },
       ]);
@@ -88,6 +88,15 @@ describe("DailyBrief", () => {
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("get_daily_brief");
     });
+  });
+
+  it("reads the memory list, not the full node list, for its suggestions", async () => {
+    setupDefaultMocks();
+    render(<DailyBrief />);
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("get_spectrum_memory_nodes");
+    });
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "get_spectrum_nodes")).toBe(false);
   });
 
   it("renders time-aware greeting", async () => {

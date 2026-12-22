@@ -781,6 +781,16 @@ async fn get_spectrum_nodes(db: tauri::State<'_, DbState>) -> Result<String, Str
     serde_json::to_string(&nodes).map_err(|e| e.to_string())
 }
 
+/// The node list the UI reloads after every message: everything except raw
+/// document passages and legacy suggestion cards (see `get_memory_nodes`).
+/// `get_spectrum_nodes` still returns the complete list for other callers.
+#[tauri::command]
+async fn get_spectrum_memory_nodes(db: tauri::State<'_, DbState>) -> Result<String, String> {
+    let graph = db.0.lock().map_err(|e| e.to_string())?;
+    let nodes = graph.get_memory_nodes().map_err(|e| e.to_string())?;
+    serde_json::to_string(&nodes).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn add_spectrum_node(
     db: tauri::State<'_, DbState>,
@@ -3515,6 +3525,7 @@ pub fn run() {
             cancel_ollama_stream,
             // Spectrum Graph — CRUD
             get_spectrum_nodes,
+            get_spectrum_memory_nodes,
             get_spectrum_node,
             add_spectrum_node,
             search_spectrum_nodes,

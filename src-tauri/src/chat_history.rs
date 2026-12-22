@@ -77,27 +77,47 @@ pub fn sanitize_history(turns: &[ChatTurn]) -> Vec<ChatTurn> {
         .collect()
 }
 
-/// Openers that mark a message as leaning on the previous exchange.
-const FOLLOW_UP_OPENERS: &[&str] = &[
-    "tell me more", "how about", "what about", "go on",
-    "it", "its", "that", "this", "these", "those", "they", "them", "he", "she",
-    "and", "but", "so", "also", "why", "more", "explain", "elaborate",
-    "continue", "same", "again",
+/// Openers that always mark a message as leaning on the previous exchange.
+const STRONG_OPENERS: &[&str] = &[
+    "what about", "how about", "tell me more", "go on", "continue", "same", "again",
+    "more", "and", "but", "also", "so", "it", "its", "that", "this", "these", "those",
+    "they", "them", "he", "she",
 ];
 
-/// True when a message probably depends on the previous exchange: it has fewer
-/// than 3 search terms (by the graph's own term logic), or it opens with a
-/// pronoun / connective such as "it", "that", "why", "tell me more".
+/// Openers that mark a follow-up only when the message is also short.
+const WEAK_OPENERS: &[&str] = &["why", "explain", "elaborate"];
+
+/// Words that point back at something said earlier.
+const REFERENTIAL_WORDS: &[&str] = &[
+    "it", "its", "that", "this", "these", "those", "they", "them", "one", "ones",
+];
+
+/// True when `lower` starts with `opener` followed by a non-letter or the end.
+fn starts_with_word(lower: &str, opener: &str) -> bool {
+    lower
+        .strip_prefix(opener)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphabetic()))
+}
+
+/// True when a message probably depends on the previous exchange. It is a
+/// follow-up when it opens with a strong opener ("what about", "and", "it", ...),
+/// or when it has fewer than 3 search terms and either opens with "why" /
+/// "explain" / "elaborate" or contains a pointing word such as "it" or "those".
+/// Treating every short message as a follow-up made short new-topic questions
+/// ("What is X?") inherit the previous question and lose their own document;
+/// on a small hand-made check this rule kept the right document more often.
 pub fn is_follow_up(message: &str) -> bool {
     let lower = message.trim().to_lowercase();
-    if crate::spectrum_graph::SpectrumGraph::search_terms(&lower, &[]).len() < 3 {
+    if STRONG_OPENERS.iter().any(|o| starts_with_word(&lower, o)) {
         return true;
     }
-    FOLLOW_UP_OPENERS.iter().any(|opener| {
-        lower
-            .strip_prefix(opener)
-            .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphabetic()))
-    })
+    if crate::spectrum_graph::SpectrumGraph::search_terms(&lower, &[]).len() >= 3 {
+        return false;
+    }
+    WEAK_OPENERS.iter().any(|o| starts_with_word(&lower, o))
+        || lower
+            .split(|c: char| !c.is_alphabetic())
+            .any(|w| REFERENTIAL_WORDS.contains(&w))
 }
 
 /// Text used for the query embedding and graph retrieval. For a follow-up with
@@ -187,25 +207,36 @@ mod tests {
     #[test]
     fn follow_up_rule() {
         for yes in [
-            "why does that matter?",
-            "Tell me more",
-            "it's slow on battery, how do I fix the configuration settings",
-            "And what about the regional storage replication policies?",
-            "How about Kubernetes clusters running stateful workloads?",
-            "explain",
-            "Elaborate on the indexing pipeline throughput numbers please",
-            "go on",
-            "same for the second database cluster replication",
-            "they mentioned quarterly revenue forecasting accuracy",
+            "Was it exploited in the wild?",
+            "Why does that matter?",
+            "What about archiving it?",
+            "And the recommended value?",
+            "How long is it maintained?",
+            "Tell me more about those policies",
+            "Why should I upgrade?",
+            "What about T1685?",
+            "How do I mitigate it?",
+            "it?",
+            "Why?",
+            "more",
+            "That one",
+            "and for HANA?",
+            "  SO what now  ",
         ] {
             assert!(is_follow_up(yes), "expected follow-up: {yes}");
         }
         for no in [
-            "Describe photosynthesis inside chloroplast membranes",
-            "Itinerary planning for Lisbon weekend museums",
-            "Explanation of Rust borrow checker lifetimes",
-            "Summarize quarterly revenue forecasting accuracy",
-            "Theory behind gradient descent convergence rates",
+            "What is ASI01?",
+            "What is UCON?",
+            "What is Patch Day?",
+            "What is T1685?",
+            "What is clean core?",
+            "What is SAProuter?",
+            "Which SAP Note fixes CVE-2025-31324?",
+            "Why is the RFC gateway simulation mode risky for production systems?",
+            "Explain how the Security Audit Log stores integrity-protected audit files",
+            "Morning",
+            "itinerary planning checklist template",
         ] {
             assert!(!is_follow_up(no), "expected standalone: {no}");
         }
